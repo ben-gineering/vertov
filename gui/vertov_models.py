@@ -68,6 +68,7 @@ class DeviceConfig:
     capture_dir: str | None = None
     video_dir: str | None = None
     ui_url: str | None = None
+    ui_links: list[dict[str, str]] | None = None
     notes: str | None = None
 
     @classmethod
@@ -88,6 +89,7 @@ class DeviceConfig:
             capture_dir=data.get("capture_dir"),
             video_dir=data.get("video_dir"),
             ui_url=data.get("ui_url"),
+            ui_links=data.get("ui_links"),
             notes=data.get("notes"),
         )
 

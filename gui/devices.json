@@ -12,7 +12,10 @@
       "mjpeg_url": "http://127.0.0.1:8000/stream",
       "ssh_user": "pi",
       "video_dir": "/media/RAW",
-      "ui_url": "5000",
+      "ui_links": [
+        {"label": "cinemate UI", "url": "http://10.20.10.5:5000/"},
+        {"label": "cinemate stream", "url": "http://10.20.10.5:8000/stream"}
+      ],
       "tags": [
         "main",
         "camera"
@@ -28,6 +31,9 @@
       "osc_port": 1370,
       "ssh_user": "root",
       "capture_dir": "/zynthian/zynthian-my-data/capture",
+      "ui_links": [
+        {"label": "zynthian webui", "url": "http://10.40.0.10/"}
+      ],
       "tags": [
         "main",
         "audio"

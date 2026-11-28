@@ -672,16 +672,19 @@ def build_device_card(cfg: DeviceConfig) -> None:
             ui.space().style("height: 200px")
         status_refs[cfg.id] = ui.label("idle").classes("text-caption text-grey")
         info_refs[cfg.id] = ui.label(f"{cfg.type.value} | {cfg.role.value} | {cfg.host}").classes("text-caption text-grey-6")
-        if cfg.ui_url:
-            link_style = "color:#8ab4f8;font-size:13px;"
-            if str(cfg.ui_url).startswith("http"):
-                ui.html(f'<a href="{cfg.ui_url}" target="_blank" rel="noopener" '
-                        f'style="{link_style}">{cfg.name} UI ↗</a>')
+        ui_links = cfg.ui_links or ([{"label": f"{cfg.name} UI", "url": cfg.ui_url}] if cfg.ui_url else [])
+        link_style = "color:#8ab4f8;font-size:13px;"
+        for link in ui_links:
+            url = str(link.get("url", ""))
+            label = str(link.get("label", f"{cfg.name} UI"))
+            if url.startswith("http"):
+                ui.html(f'<a href="{url}" target="_blank" rel="noopener" '
+                        f'style="{link_style}">{label} ↗</a>')
             else:
                 # bare port: resolve against whatever host serves the GUI (wifi + hotspot mode)
                 ui.html(
                     f'<a href="#" target="_blank" rel="noopener" style="{link_style}" '
-                    f"onclick=\"this.href='http://'+location.hostname+':{cfg.ui_url}/'\">{cfg.name} UI ↗</a>"
+                    f"onclick=\"this.href='http://'+location.hostname+':{url}'\">{label} ↗</a>"
                 )
         with ui.row().classes("w-full items-center gap-2"):
             ui.switch("ARM V", value=state.armed_video,
