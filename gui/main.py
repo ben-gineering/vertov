@@ -325,7 +325,9 @@ async def _rolling_sweeper(device_id: str, folder: Path, window_s: float) -> Non
             removed = await asyncio.to_thread(_sweep_once, folder, window_s)
             if removed:
                 log.info("sweeper %s: removed %d DNGs", device_id, removed)
-            await asyncio.sleep(30.0)
+            # cadence must stay well below the window or the kept span overshoots it
+            # (observed: 30 s window + 30 s cadence kept 41.9 s)
+            await asyncio.sleep(min(30.0, max(2.0, window_s / 6.0)))
     except asyncio.CancelledError:
         raise
 
