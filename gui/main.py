@@ -677,14 +677,17 @@ def build_device_card(cfg: DeviceConfig) -> None:
         for link in ui_links:
             url = str(link.get("url", ""))
             label = str(link.get("label", f"{cfg.name} UI"))
+            # sanitize=False: NiceGUI's default sanitizer strips target=_blank AND
+            # onclick, which left href="#" links that opened the GUI itself
             if url.startswith("http"):
                 ui.html(f'<a href="{url}" target="_blank" rel="noopener" '
-                        f'style="{link_style}">{label} ↗</a>')
+                        f'style="{link_style}">{label} ↗</a>', sanitize=False)
             else:
                 # bare port: resolve against whatever host serves the GUI (wifi + hotspot mode)
                 ui.html(
                     f'<a href="#" target="_blank" rel="noopener" style="{link_style}" '
-                    f"onclick=\"this.href='http://'+location.hostname+':{url}'\">{label} ↗</a>"
+                    f"onclick=\"this.href='http://'+location.hostname+':{url}'\">{label} ↗</a>",
+                    sanitize=False,
                 )
         with ui.row().classes("w-full items-center gap-2"):
             ui.switch("ARM V", value=state.armed_video,
