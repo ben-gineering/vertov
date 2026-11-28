@@ -86,6 +86,7 @@ tl_prev_fps: dict[str, str | None] = {}
 rolling_take_meta: dict[str, dict] = {}
 
 active_take_manifest: TakeManifest | None = None
+note_input = None  # set by the page builder; read at REC start to carry a pre-typed note into the new take
 master_rec = False
 
 
@@ -542,6 +543,7 @@ async def start_all() -> None:
     active_take_manifest = TakeManifest.new_armed(None, armed)
     active_take_manifest.status = "recording"
     active_take_manifest.started_at = utc_now()
+    active_take_manifest.notes = _note_input_value().strip() or None
     for cfg, av, aa, _mode, _param in armed:
         state = device_states[cfg.id]
         state.current_take_id = active_take_manifest.take_id
@@ -578,6 +580,7 @@ async def device_rec(device_id: str) -> None:
     active_take_manifest = TakeManifest.new_armed(None, [(cfg, av, aa, state.capture_mode, state.mode_param)])
     active_take_manifest.status = "recording"
     active_take_manifest.started_at = utc_now()
+    active_take_manifest.notes = _note_input_value().strip() or None
     state.current_take_id = active_take_manifest.take_id
     update_manifest_ui()
     persist_runtime_state()
@@ -635,6 +638,17 @@ def set_take_note(value: str) -> None:
     persist_runtime_state()
     update_manifest_ui()
     ui.notify("note saved to take manifest", type="positive")
+
+
+def _note_input_value() -> str:
+    return (note_input.value or "") if note_input is not None else ""
+
+
+def _save_note_on_blur(e) -> None:
+    """Blur saves too — but only while recording: pre-REC typing belongs to the NEXT take (carried over at REC), not the stale active one."""
+    m = active_take_manifest
+    if m is not None and m.status == "recording":
+        set_take_note(e.sender.value)
 
 
 def build_device_card(cfg: DeviceConfig) -> None:
@@ -716,6 +730,7 @@ def main_page() -> None:
                                   value=(active_take_manifest.notes or "") if active_take_manifest else "")
             note_input.props("dense").classes("w-full")
             note_input.on("keydown.enter", lambda e: set_take_note(e.sender.value))
+            note_input.on("blur", _save_note_on_blur)
             ui.label("Enter saves the note into the take manifest").classes("text-caption text-grey-5")
 
     with ui.row().classes("w-full items-start gap-4 q-mt-md"):
