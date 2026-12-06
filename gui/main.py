@@ -803,8 +803,9 @@ def build_device_card(cfg: DeviceConfig) -> None:
                 if state.capture_mode is CaptureMode.NORMAL:
                     param_input_refs[cfg.id].disable()
         with ui.row().classes("w-full gap-2"):
-            rec_label = "CAM REC" if cfg.type is DeviceType.CINEPI else "ZYN REC"
-            stop_label = "CAM STOP" if cfg.type is DeviceType.CINEPI else "ZYN STOP"
+            rec_prefix = {DeviceType.CINEPI: "CAM", DeviceType.ZYNTHIAN: "ZYN", DeviceType.DESKTOP: "DESK"}[cfg.type]
+            rec_label = f"{rec_prefix} REC"
+            stop_label = f"{rec_prefix} STOP"
             button_refs[cfg.id] = ui.button(rec_label, on_click=lambda did=cfg.id: device_rec(did)).props("unelevated").classes("w-full").style(IDLE_BUTTON_STYLE)
             ui.button(stop_label, on_click=lambda did=cfg.id: device_stop(did)).props("unelevated").classes("w-full").style(IDLE_BUTTON_STYLE)
 
