@@ -190,7 +190,8 @@ def update_take_entry_from_state(device_id: str) -> None:
     entry.output_file = state.latest_file
     entry.ingest_status = state.ingest_status
     entry.error = state.last_error
-    entry.metadata = dict(state.telemetry)
+    # merge (not replace): the desktop STOP path stores leg info here and must survive the poll
+    entry.metadata = {**entry.metadata, **dict(state.telemetry)}
 
 
 def set_button_active(btn: ui.button, active: bool) -> None:
