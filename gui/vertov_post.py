@@ -122,18 +122,34 @@ def ffprobe_duration(path: Path) -> float:
 def inspect_take(take_dir: Path) -> dict[str, Any]:
     manifest = load_json(find_manifest(take_dir))
     cinepi_dir = find_cinepi_dir(take_dir)
-    audio_file = find_audio_file(take_dir)
-    if audio_file is None and cinepi_dir is not None:
-        # cinemate's own audio recording outranks the desktop mic fallback
-        audio_file = find_cinepi_audio(cinepi_dir)
+    zynthian_wav = find_audio_file(take_dir)
+    cinepi_wav = find_cinepi_audio(cinepi_dir) if cinepi_dir is not None else None
     desktop = find_desktop_leg(take_dir)
     desktop_webcam = desktop["webcam"] if desktop else None
     desktop_mic = desktop["mic"] if desktop else None
-    if audio_file is None:
-        audio_file = desktop_mic
+
+    # Audio priority for the cinepi proxy: cinepi's own wav, then the zynthian leg.
+    # The desktop mic never serves the cinepi proxy — it pairs with the desktop
+    # webcam leg (own mux). Exception: audio-only takes, where the desktop mic IS
+    # the take (no cinepi video, no webcam).
+    warnings: list[str] = []
+    if cinepi_wav is not None:
+        audio_file, audio_source = cinepi_wav, "cinepi"
+    elif zynthian_wav is not None:
+        audio_file, audio_source = zynthian_wav, "zynthian"
+    elif desktop_webcam is None and desktop_mic is not None:
+        audio_file, audio_source = desktop_mic, "desktop_mic"
+    else:
+        audio_file, audio_source = None, None
+
+    entry = next((d for d in manifest.get("devices", []) if d.get("device_type") == "cinepi"), None)
+    cinepi_audio_intent = bool((entry or {}).get("armed_audio"))
+    if cinepi_audio_intent and cinepi_wav is None and cinepi_dir is not None:
+        warnings.append(
+            "cinepi audio armed (intent) but no cinepi wav in the DNG dir — rendering video-only"
+        )
     if cinepi_dir is None and desktop_webcam is None and audio_file is None:
         raise RuntimeError("take has neither a video nor an audio leg")
-    entry = next((d for d in manifest.get("devices", []) if d.get("device_type") == "cinepi"), None)
     mode = (entry or {}).get("capture_mode", "normal")
     params = (entry or {}).get("mode_params") or {}
     fps = detect_fps(manifest)
@@ -188,6 +204,9 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
         "desktop_webcam": str(desktop_webcam) if desktop_webcam else None,
         "desktop_mic": str(desktop_mic) if desktop_mic else None,
         "audio_file": str(audio_file) if audio_file else None,
+        "audio_source": audio_source,
+        "cinepi_audio_intent": cinepi_audio_intent,
+        "warnings": warnings,
         "capture_mode": mode,
         "mode_params": params,
         "sync_mode": sync_mode,
@@ -313,6 +332,18 @@ def mux_audio(take_dir: Path) -> Path:
             run(["cp", src, str(dst)])
         metadata[f"{key}_src"] = src
         metadata[key] = str(dst)
+    # the desktop mic pairs with the desktop video, never with the cinepi proxy —
+    # give the desktop legs their own deliverable
+    webcam_out = None
+    if info.get("desktop_webcam") and info.get("desktop_mic"):
+        webcam_proxy = post_dir / "webcam.mp4"
+        run(["ffmpeg", "-y", "-i", info["desktop_webcam"], "-c", "copy",
+             "-movflags", "+faststart", "-f", "mp4", str(webcam_proxy)])
+        desktop_info = info | {"audio_file": info["desktop_mic"], "audio_offset_sec": 0.0}
+        webcam_out = _mux_video_audio(desktop_info, webcam_proxy, post_dir, "webcam_with_audio.mp4", "aac")
+    for w in info.get("warnings", []):
+        print(f"WARNING: {w}")
+    metadata["webcam_with_audio"] = str(webcam_out) if webcam_out else None
     (post_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     return output
 

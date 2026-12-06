@@ -4,7 +4,7 @@
       "id": "cinepi_main",
       "name": "Cinepi Main",
       "type": "cinepi",
-      "role": "video",
+      "role": "hybrid",
       "host": "10.20.10.5",
       "enabled": true,
       "redis_host": "localhost",
