@@ -521,7 +521,8 @@ async def stop_device(device_id: str, *, want_video: bool | None = None, want_au
                     "legs": stop_info["legs"],
                 }
                 entry.ingest_status = IngestStatus.PENDING
-            failed = [n for n, r in stop_info.get("legs", {}).items() if r.get("returncode") not in (0, None)]
+            failed = [n for n, r in stop_info.get("legs", {}).items() if r.get("returncode") not in (0, None, 255)]
+            # 255 = ffmpeg's exit code on SIGTERM — that IS the clean STOP path
             if failed:
                 detail = ", ".join(f"{n} (rc={stop_info['legs'][n]['returncode']})" for n in failed)
                 ui.notify(f"{cfg.name}: leg(s) ended with error: {detail} — see logs", type="warning")
