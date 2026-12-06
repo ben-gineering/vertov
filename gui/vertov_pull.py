@@ -167,6 +167,22 @@ def print_take_summary(manifest: dict[str, Any], devices_cfg: dict[str, Any], in
         param_str = " ".join(f"{k}={v}" for k, v in params.items())
         print(f"  - {device_id} [{cfg['type']}] mode={mode} {param_str}")
         try:
+            if cfg["type"] == "desktop":
+                # desktop legs live on the vertov host, not on the device — show them from the manifest
+                meta = ((device.get("metadata") or {}).get("desktop") or {})
+                leg_dir = meta.get("leg_dir")
+                pi = next((d for d in devices_cfg["devices"] if d.get("type") == "cinepi"), None)
+                vh = ingest_cfg.get("vertov_host", {})
+                user = (pi or {}).get("ssh_user") or vh.get("ssh_user", "pi")
+                host = (pi or {}).get("host") or vh.get("host")
+                if not leg_dir:
+                    print("      (no leg recorded — leg never started)")
+                    continue
+                size = remote_size(user, host, leg_dir)
+                if size is not None:
+                    total += size
+                print(f"      {leg_dir}  ({human_size(size)})")
+                continue
             for cand in choose_candidates(manifest, device, cfg, ingest_cfg):
                 size = remote_size(cfg["ssh_user"], cfg["host"], cand)
                 if size is not None:
