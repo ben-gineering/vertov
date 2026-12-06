@@ -368,7 +368,7 @@ def _desktop_start(cfg: DeviceConfig, leg_dir: Path, want_video: bool, want_audi
                 raise RuntimeError("desktop device has no stream_url configured")
             procs["webcam"] = _spawn_leg([
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-rtsp_transport", "tcp", "-rw_timeout", "20000000",
+                "-rtsp_transport", "tcp", "-timeout", "20000000",
                 "-i", cfg.stream_url,
                 "-c", "copy", "-f", "matroska", str(leg_dir / "webcam.mkv"),
             ], leg_dir / "webcam.log")
