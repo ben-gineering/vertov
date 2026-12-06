@@ -52,6 +52,14 @@ def find_audio_file(take_dir: Path) -> Path | None:
     return matches[0] if matches else None
 
 
+def find_cinepi_audio(cinepi_dir: Path) -> Path | None:
+    """Cinemate's own audio recording (e.g. <dirname>.wav / cam0.wav) inside the DNG dir."""
+    wavs = sorted(p for p in cinepi_dir.glob("*.wav") if p.is_file())
+    if len(wavs) > 1:
+        raise RuntimeError(f"expected at most one cinepi-side wav in {cinepi_dir}, found {len(wavs)}")
+    return wavs[0] if wavs else None
+
+
 def find_desktop_leg(take_dir: Path) -> dict[str, Any] | None:
     """Desktop legs are rsynced as desktop_main_<dirname>/ holding webcam.mkv and/or mic.wav."""
     for d in sorted(take_dir.glob("desktop_main_*")):
@@ -115,6 +123,9 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
     manifest = load_json(find_manifest(take_dir))
     cinepi_dir = find_cinepi_dir(take_dir)
     audio_file = find_audio_file(take_dir)
+    if audio_file is None and cinepi_dir is not None:
+        # cinemate's own audio recording outranks the desktop mic fallback
+        audio_file = find_cinepi_audio(cinepi_dir)
     desktop = find_desktop_leg(take_dir)
     desktop_webcam = desktop["webcam"] if desktop else None
     desktop_mic = desktop["mic"] if desktop else None
