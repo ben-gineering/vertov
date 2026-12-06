@@ -52,6 +52,32 @@ def find_audio_file(take_dir: Path) -> Path | None:
     return matches[0] if matches else None
 
 
+def find_desktop_leg(take_dir: Path) -> dict[str, Any] | None:
+    """Desktop legs are rsynced as desktop_main_<dirname>/ holding webcam.mkv and/or mic.wav."""
+    for d in sorted(take_dir.glob("desktop_main_*")):
+        if not d.is_dir():
+            continue
+        webcam = d / "webcam.mkv"
+        mic = d / "mic.wav"
+        if webcam.exists() or mic.exists():
+            return {"dir": d, "webcam": webcam if webcam.exists() else None, "mic": mic if mic.exists() else None}
+    return None
+
+
+def ffprobe_fps(path: Path) -> float | None:
+    cp = run([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=r_frame_rate",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+    ])
+    try:
+        num, den = cp.stdout.strip().split("/")
+        rate = float(num) / float(den)
+        return rate if rate > 0 else None
+    except (ValueError, TypeError, ZeroDivisionError):
+        return None
+
+
 def detect_fps(manifest: dict[str, Any]) -> float | None:
     fps = None
     for device in manifest.get("devices", []):
@@ -89,7 +115,12 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
     manifest = load_json(find_manifest(take_dir))
     cinepi_dir = find_cinepi_dir(take_dir)
     audio_file = find_audio_file(take_dir)
-    if cinepi_dir is None and audio_file is None:
+    desktop = find_desktop_leg(take_dir)
+    desktop_webcam = desktop["webcam"] if desktop else None
+    desktop_mic = desktop["mic"] if desktop else None
+    if audio_file is None:
+        audio_file = desktop_mic
+    if cinepi_dir is None and desktop_webcam is None and audio_file is None:
         raise RuntimeError("take has neither a video nor an audio leg")
     entry = next((d for d in manifest.get("devices", []) if d.get("device_type") == "cinepi"), None)
     mode = (entry or {}).get("capture_mode", "normal")
@@ -101,7 +132,12 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
         raise RuntimeError(f"no dng files found in {cinepi_dir}")
     audio_duration = ffprobe_duration(audio_file) if audio_file is not None else None
 
-    if mode == "timelapse":
+    if cinepi_dir is None and desktop_webcam is not None:
+        # desktop-only take: the webcam mkv is the video — container-faithful copy, no fps derivation
+        effective_fps = ffprobe_fps(desktop_webcam)
+        video_duration = ffprobe_duration(desktop_webcam)
+        sync_mode = "desktop_copy"
+    elif mode == "timelapse":
         # Interval-clocked video: audio is recorded real-time alongside and is
         # NOT the sync master here — the capture fps comes from the manifest.
         capture_fps = float(params.get("capture_fps") or 0.0) or (1.0 / float(params.get("interval_s") or 1.0))
@@ -138,6 +174,8 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
         "take_dir": str(take_dir),
         "notes": manifest.get("notes"),
         "cinepi_dir": str(cinepi_dir) if cinepi_dir else None,
+        "desktop_webcam": str(desktop_webcam) if desktop_webcam else None,
+        "desktop_mic": str(desktop_mic) if desktop_mic else None,
         "audio_file": str(audio_file) if audio_file else None,
         "capture_mode": mode,
         "mode_params": params,
@@ -224,6 +262,19 @@ def _mux_video_audio(info: dict[str, Any], video_file: Path, post_dir: Path, out
 def mux_audio(take_dir: Path) -> Path:
     info = inspect_take(take_dir)
     post_dir = ensure_post_dir(take_dir)
+    if not info["cinepi_dir"] and info["desktop_webcam"]:
+        # desktop-only take: the webcam mkv IS the video — container-faithful remux, attach audio
+        proxy = post_dir / "proxy.mp4"
+        run(["ffmpeg", "-y", "-i", info["desktop_webcam"], "-c", "copy",
+             "-movflags", "+faststart", "-f", "mp4", str(proxy)])
+        output = _mux_video_audio(info, proxy, post_dir, "proxy_with_audio.mp4", "aac")
+        metadata = info | {
+            "proxy": str(proxy),
+            "proxy_with_audio": str(output),
+            "sync_mode": info["sync_mode"],
+        }
+        (post_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        return output
     if not info["cinepi_dir"]:
         # audio-only take: nothing to mux; carry the wav into post/
         output = post_dir / "audio_only.wav"
@@ -241,6 +292,16 @@ def mux_audio(take_dir: Path) -> Path:
         "proxy_with_audio": str(output),
         "sync_mode": info["sync_mode"],
     }
+    # mixed takes: carry the desktop legs into post/ so everything ships together
+    for key, name in (("desktop_webcam", "webcam.mkv"), ("desktop_mic", "mic.wav")):
+        src = info.get(key)
+        if not src:
+            continue
+        dst = post_dir / name
+        if Path(src).resolve() != dst.resolve():
+            run(["cp", src, str(dst)])
+        metadata[f"{key}_src"] = src
+        metadata[key] = str(dst)
     (post_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     return output
 

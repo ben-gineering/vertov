@@ -207,6 +207,25 @@ def ingest_from_manifest(manifest: dict[str, Any], devices_cfg: dict[str, Any], 
             continue
         entry["remote_dir"] = cfg.get("video_dir") or cfg.get("capture_dir")
         try:
+            if cfg["type"] == "desktop":
+                # desktop legs were recorded by the GUI onto the vertov host (the Pi)
+                meta = ((device.get("metadata") or {}).get("desktop") or {})
+                leg_dir = meta.get("leg_dir")
+                if not leg_dir:
+                    raise RuntimeError("desktop leg_dir not recorded in manifest (leg never started?)")
+                pi = next((d for d in devices_cfg["devices"] if d.get("type") == "cinepi"), None)
+                vh = ingest_cfg.get("vertov_host", {})
+                user = (pi or {}).get("ssh_user") or vh.get("ssh_user", "pi")
+                host = (pi or {}).get("host") or vh.get("host")
+                local_path = take_dir / f"{device_id}_{Path(leg_dir).name}"
+                if not dry_run:
+                    local_path.mkdir(parents=True, exist_ok=True)
+                fetch_remote_path(user, host, leg_dir.rstrip("/") + "/", local_path, dry_run)
+                entry["remote_dir"] = leg_dir
+                entry["local_files"].append(str(local_path))
+                entry["status"] = "copied"
+                report["devices"].append(entry)
+                continue
             remote_files = choose_candidates(manifest, device, cfg, ingest_cfg)
             entry["remote_files"] = remote_files
             for remote_file in remote_files:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import subprocess
 import time
 import urllib.request
 from contextlib import suppress
@@ -31,6 +32,7 @@ from vertov_models import (
     DeviceState,
     DeviceStatus,
     DeviceType,
+    IngestStatus,
     TakeManifest,
     load_device_config,
     load_device_states,
@@ -84,6 +86,8 @@ param_label_refs: dict[str, ui.label] = {}
 sweeper_tasks: dict[str, asyncio.Task] = {}
 tl_prev_fps: dict[str, str | None] = {}
 rolling_take_meta: dict[str, dict] = {}
+# desktop recorder: device_id -> {"procs": {leg: Popen}, "leg_dir": str}
+desktop_procs: dict[str, dict] = {}
 
 active_take_manifest: TakeManifest | None = None
 note_input = None  # set by the page builder; read at REC start to carry a pre-typed note into the new take
@@ -344,6 +348,63 @@ async def _resolve_rec_folder(cfg: DeviceConfig, before_newest: str | None, time
     return _newest_dng_dir(cfg)
 
 
+def _desktop_leg_dir(cfg: DeviceConfig, take_id: str) -> Path:
+    """Desktop legs are recorded locally (on the GUI host) into the take layout."""
+    return Path(cfg.video_dir or "/media/RAW") / f"{take_id}_desktop"
+
+
+def _spawn_leg(cmd: list[str], log_path: Path) -> subprocess.Popen:
+    with open(log_path, "w") as log_f:
+        return subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+
+
+def _desktop_start(cfg: DeviceConfig, leg_dir: Path, want_video: bool, want_audio: bool) -> dict[str, subprocess.Popen]:
+    """Webcam via MediaMTX runOnDemand (reader connect = publisher starts), mic via PulseAudio TCP."""
+    procs: dict[str, subprocess.Popen] = {}
+    try:
+        if want_video:
+            if not cfg.stream_url:
+                raise RuntimeError("desktop device has no stream_url configured")
+            procs["webcam"] = _spawn_leg([
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-rtsp_transport", "tcp", "-rw_timeout", "20000000",
+                "-i", cfg.stream_url,
+                "-c", "copy", "-f", "matroska", str(leg_dir / "webcam.mkv"),
+            ], leg_dir / "webcam.log")
+        if want_audio:
+            if not cfg.pulse_server or not cfg.pulse_source:
+                raise RuntimeError("desktop device has no pulse_server/pulse_source configured")
+            procs["mic"] = _spawn_leg([
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-f", "pulse", "-server", cfg.pulse_server, "-i", cfg.pulse_source,
+                "-c:a", "pcm_s16le", str(leg_dir / "mic.wav"),
+            ], leg_dir / "mic.log")
+        return procs
+    except Exception:
+        for p in procs.values():
+            p.terminate()
+        raise
+
+
+def _desktop_stop(device_id: str) -> dict:
+    """Terminate the recorder legs, wait for clean trailers, report per-leg results."""
+    info = desktop_procs.pop(device_id, None)
+    if not info:
+        return {"leg_dir": None, "legs": {}}
+    for p in info["procs"].values():
+        if p.poll() is None:
+            p.terminate()
+    results: dict = {}
+    for name, p in info["procs"].items():
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=5)
+        results[name] = {"returncode": p.returncode, "log": str(Path(info["leg_dir"]) / f"{name}.log")}
+    return {"leg_dir": info["leg_dir"], "legs": results}
+
+
 async def start_device(device_id: str, *, want_video: bool | None = None, want_audio: bool | None = None) -> None:
     cfg = device_configs_by_id[device_id]
     state = device_states[device_id]
@@ -384,6 +445,20 @@ async def start_device(device_id: str, *, want_video: bool | None = None, want_a
         elif cfg.type is DeviceType.ZYNTHIAN and want_audio:
             addr = osc_addresses.setdefault(device_id, liblo.Address(cfg.host, cfg.osc_port or ZYNTHIAN_OSC_PORT))
             liblo.send(addr, "/CUIA/START_AUDIO_RECORD")
+            state.mark_seen()
+            state.set_recording(True)
+        elif cfg.type is DeviceType.DESKTOP and (want_video or want_audio):
+            take = active_take_manifest
+            if take is None:
+                raise RuntimeError("desktop recording requires an active take")
+            leg_dir = _desktop_leg_dir(cfg, take.take_id)
+            leg_dir.mkdir(parents=True, exist_ok=True)
+            procs = _desktop_start(cfg, leg_dir, want_video, want_audio)
+            await asyncio.sleep(1.0)
+            dead = [n for n, p in procs.items() if p.poll() is not None]
+            if dead:
+                raise RuntimeError(f"desktop leg(s) failed to start: {', '.join(dead)} — see logs in {leg_dir}")
+            desktop_procs[device_id] = {"procs": procs, "leg_dir": str(leg_dir)}
             state.mark_seen()
             state.set_recording(True)
         update_take_entry_from_state(device_id)
@@ -433,6 +508,23 @@ async def stop_device(device_id: str, *, want_video: bool | None = None, want_au
             liblo.send(addr, "/CUIA/STOP_AUDIO_RECORD")
             state.mark_seen()
             state.set_recording(False)
+        elif cfg.type is DeviceType.DESKTOP:
+            state.mark_seen()
+            state.set_recording(False)
+            stop_info = _desktop_stop(device_id)
+            entry = take_entry(device_id)
+            if entry is not None and stop_info["leg_dir"]:
+                entry.metadata["desktop"] = {
+                    "leg_dir": stop_info["leg_dir"],
+                    "webcam": "webcam.mkv",
+                    "mic": "mic.wav",
+                    "legs": stop_info["legs"],
+                }
+                entry.ingest_status = IngestStatus.PENDING
+            failed = [n for n, r in stop_info.get("legs", {}).items() if r.get("returncode") not in (0, None)]
+            if failed:
+                detail = ", ".join(f"{n} (rc={stop_info['legs'][n]['returncode']})" for n in failed)
+                ui.notify(f"{cfg.name}: leg(s) ended with error: {detail} — see logs", type="warning")
         update_take_entry_from_state(device_id)
         update_device_card(device_id)
         update_master_ui()
@@ -622,6 +714,12 @@ def poll_status() -> None:
                     info_refs[cfg.id].set_text(" | ".join([cfg.type.value, cfg.role.value, cfg.host] + parts))
             elif cfg.type is DeviceType.ZYNTHIAN:
                 state.mark_seen()
+            elif cfg.type is DeviceType.DESKTOP:
+                state.mark_seen()
+                info = desktop_procs.get(cfg.id)
+                recording = bool(info) and any(p.poll() is None for p in info["procs"].values())
+                state.actual_recording = recording
+                state.status = DeviceStatus.RECORDING if recording else DeviceStatus.IDLE
         update_take_entry_from_state(cfg.id)
         update_device_card(cfg.id)
     update_master_ui()

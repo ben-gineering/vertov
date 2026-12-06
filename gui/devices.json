@@ -22,6 +22,23 @@
       ]
     },
     {
+      "id": "desktop_main",
+      "name": "Desktop",
+      "type": "desktop",
+      "role": "hybrid",
+      "host": "10.40.0.1",
+      "enabled": true,
+      "stream_url": "rtsp://10.40.0.1:8554/webcam",
+      "pulse_server": "tcp:10.40.0.1:4713",
+      "pulse_source": "alsa_input.usb-R__DE_R__DE_VideoMic_GO_II_66FC9243-00.mono-fallback",
+      "video_dir": "/media/RAW",
+      "ui_links": [
+        { "label": "webcam stream (HLS)", "url": "http://10.40.0.1:8888/webcam" },
+        { "label": "MediaMTX", "url": "http://10.40.0.1:9997" }
+      ],
+      "tags": [ "main", "desk" ]
+    },
+    {
       "id": "zynthian_main",
       "name": "Zynthian Main",
       "type": "zynthian",

@@ -12,6 +12,7 @@ import uuid
 class DeviceType(str, Enum):
     CINEPI = "cinepi"
     ZYNTHIAN = "zynthian"
+    DESKTOP = "desktop"
 
 
 class DeviceRole(str, Enum):
@@ -69,6 +70,9 @@ class DeviceConfig:
     video_dir: str | None = None
     ui_url: str | None = None
     ui_links: list[dict[str, str]] | None = None
+    stream_url: str | None = None
+    pulse_server: str | None = None
+    pulse_source: str | None = None
     notes: str | None = None
 
     @classmethod
@@ -90,6 +94,9 @@ class DeviceConfig:
             video_dir=data.get("video_dir"),
             ui_url=data.get("ui_url"),
             ui_links=data.get("ui_links"),
+            stream_url=data.get("stream_url"),
+            pulse_server=data.get("pulse_server"),
+            pulse_source=data.get("pulse_source"),
             notes=data.get("notes"),
         )
 
