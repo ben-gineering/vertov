@@ -107,7 +107,8 @@ def main():
     scene["vertov_warnings"] = " | ".join(meta.get("warnings") or [])
 
     r = scene.render
-    r.image_settings.file_format = "FFMPEG"
+    # Blender 5.x: movie output is enabled via ffmpeg.format ('NO_FILE' = off);
+    # image_settings.file_format is stills-only there now (no 'FFMPEG' item)
     r.ffmpeg.format = "MPEG4"
     r.ffmpeg.codec = "H264"
     r.ffmpeg.audio_codec = "AAC"

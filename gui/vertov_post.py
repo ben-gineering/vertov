@@ -462,7 +462,12 @@ def build_vse_project(take_dir: Path) -> Path | None:
         if "VSE project" in line or "note:" in line or "Error" in line:
             print(line)
     blend = take_dir / "post" / "edit.blend"
-    return blend if blend.exists() else None
+    if blend.exists():
+        return blend
+    tail = (cp.stderr or "").splitlines()[-6:]
+    if tail:
+        print("VSE build failed (blender stderr):", *tail, sep="\n  ")
+    return None
 
 
 def cmd_vse(args):
