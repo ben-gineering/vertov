@@ -314,8 +314,8 @@ def cmd_manifest(args):
     maybe_run_post(report, args.dry_run)
 
 
-def cmd_takes(args):
-    """List all manifests from the Pi: id | date | status | duration | devices."""
+def cmd_list(args):
+    """List all manifests from the Pi: id | date | status | duration | devices | notes."""
     ingest_cfg = load_json(Path(args.ingest_config))
     vh = ingest_cfg["vertov_host"]
     dest = Path("/tmp/vertov_pull/manifests")
@@ -333,6 +333,9 @@ def cmd_takes(args):
         dur = f"{(stop - start).total_seconds():.0f}s" if start and stop else "-"
         devices = " ".join(f"{d['device_id']}[{d.get('capture_mode', 'normal')}]" for d in m.get("devices", []))
         print(f"{m.get('take_id', p.stem):<34} {str(m.get('created_at'))[:10]:<11} {str(m.get('status')):<9} {dur:>8}  {devices}")
+        note = (m.get("notes") or "").strip()
+        if note:
+            print(f"{'':34} note: {note}")
     print(f"{count} takes")
 
 
@@ -350,7 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     latest.add_argument("--dry-run", action="store_true")
     latest.set_defaults(func=cmd_latest)
 
-    take = sub.add_parser("take", help="pull a take by id (see 'takes')")
+    take = sub.add_parser("take", help="pull a take by id (see 'list')")
     take.add_argument("take_id")
     take.add_argument("--dry-run", action="store_true")
     take.set_defaults(func=cmd_take)
@@ -360,7 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
     manifest.add_argument("--dry-run", action="store_true")
     manifest.set_defaults(func=cmd_manifest)
 
-    sub.add_parser("takes", help="list all takes/manifests on the Pi").set_defaults(func=cmd_takes)
+    sub.add_parser("list", help="list all takes/manifests on the Pi, with notes").set_defaults(func=cmd_list)
 
     report = sub.add_parser("report")
     report.add_argument("report_path")
