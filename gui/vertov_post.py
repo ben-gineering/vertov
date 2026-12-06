@@ -442,6 +442,35 @@ def cmd_inspect(args):
     print(json.dumps(inspect_take(Path(args.take_dir)), indent=2))
 
 
+def build_vse_project(take_dir: Path) -> Path | None:
+    """Blender VSE project (post/edit.blend) via headless blender; None if unavailable."""
+    blender = shutil.which("blender")
+    if blender is None:
+        print("blender not found — skipping VSE project (run 'vse' on a machine with blender)")
+        return None
+    meta_path = take_dir / "post" / "metadata.json"
+    if not meta_path.exists():
+        meta_path.write_text(json.dumps(inspect_take(take_dir), indent=2) + "\n")
+    builder = Path(__file__).with_name("vertov_vse_build.py")
+    try:
+        cp = run([blender, "--background", "--python", str(builder), "--", str(take_dir)])
+    except subprocess.CalledProcessError as exc:
+        tail = (exc.stderr or "").splitlines()[-5:]
+        print("VSE build failed:", *tail, sep="\n  ")
+        return None
+    for line in cp.stdout.splitlines():
+        if "VSE project" in line or "note:" in line or "Error" in line:
+            print(line)
+    blend = take_dir / "post" / "edit.blend"
+    return blend if blend.exists() else None
+
+
+def cmd_vse(args):
+    blend = build_vse_project(Path(args.take_dir))
+    if blend:
+        print(blend)
+
+
 def cmd_proxy(args):
     print(render_proxy(Path(args.take_dir)))
 
@@ -456,6 +485,7 @@ def cmd_full(args):
     if info["cinepi_dir"]:
         render_proxy(take_dir)
     print(mux_audio(take_dir))
+    build_vse_project(take_dir)
 
 
 def cmd_lossless(args):
@@ -466,7 +496,7 @@ def cmd_lossless(args):
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="command", required=True)
-    for name, func in (("inspect", cmd_inspect), ("proxy", cmd_proxy), ("mux", cmd_mux), ("full", cmd_full), ("lossless", cmd_lossless)):
+    for name, func in (("inspect", cmd_inspect), ("proxy", cmd_proxy), ("mux", cmd_mux), ("full", cmd_full), ("lossless", cmd_lossless), ("vse", cmd_vse)):
         sp = sub.add_parser(name)
         sp.add_argument("take_dir")
         sp.set_defaults(func=func)
