@@ -93,7 +93,7 @@ def remote_find_file_candidates(user: str, host: str, remote_dir: str, exts: set
 def remote_find_dir_candidates(user: str, host: str, remote_dir: str) -> list[dict[str, Any]]:
     cmd = (
         f"find {shlex.quote(remote_dir)} -mindepth 1 -maxdepth 1 -type d "
-        "-printf '%T@\t%p\n' | sort -n"
+        "-printf '%T@\\t%p\\n' | sort -n"
     )
     cp = run(["ssh", ssh_target(user, host), cmd])
     items = []
@@ -101,6 +101,10 @@ def remote_find_dir_candidates(user: str, host: str, remote_dir: str) -> list[di
         if not line.strip():
             continue
         ts_raw, path = line.split("\t", 1)
+        # desktop recorder legs live in the same video_dir but belong to the desktop device,
+        # never to the cinepi candidate match (their mtimes overlap adjacent takes)
+        if path.rstrip("/").endswith("_desktop"):
+            continue
         items.append({"ts": float(ts_raw), "path": path})
     return items
 
