@@ -372,15 +372,40 @@ def develop_frames(dng_files: list[Path], develop_dir: Path, jobs: int, im_bin: 
     """Develop DNGs to 16-bit PNGs in parallel (magick/convert via libraw: demosaic + AsShotNeutral WB)."""
     develop_dir.mkdir(parents=True, exist_ok=True)
 
-    def one(item: tuple[int, Path]) -> Path:
+    def one(item: tuple[int, Path]) -> Path | None:
         i, src = item
         out = develop_dir / f"{i:09d}.png"
-        if not out.exists():
+        if out.exists() and out.stat().st_size > 0:
+            return out  # resume: skip already-developed frames
+        try:
             run([im_bin, str(src), "-depth", "16", str(out)])
+        except subprocess.CalledProcessError as exc:
+            tail = ((exc.stderr or "").strip().splitlines() or ["?"])[-1]
+            print(f"WARNING: develop failed for frame {i:09d} ({src.name}): {tail}")
+            if out.exists():
+                out.unlink()
+            return None
         return out
 
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        return list(ex.map(one, enumerate(dng_files)))
+        results = list(ex.map(one, enumerate(dng_files)))
+
+    failed = [i for i, r in enumerate(results) if r is None]
+    if failed:
+        developed = {i: r for i, r in enumerate(results) if r is not None}
+        filled = 0
+        for i in failed:
+            prev = max((j for j in developed if j < i), default=None)
+            nxt = min((j for j in developed if j > i), default=None)
+            src_i = prev if prev is not None else nxt
+            if src_i is None:
+                continue  # no developed frame at all; encode will fail loudly
+            out = develop_dir / f"{i:09d}.png"
+            shutil.copyfile(developed[src_i], out)
+            developed[i] = out
+            filled += 1
+        print(f"WARNING: {len(failed)} corrupt/unreadable frame(s); filled {filled} gap(s) by holding nearest good frame")
+    return [r for r in results if r is not None]
 
 
 def render_quality(take_dir: Path, *, jobs: int = 0, develop_dir: Path | None = None,
