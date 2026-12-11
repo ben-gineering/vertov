@@ -280,7 +280,15 @@ def _mux_video_audio(info: dict[str, Any], video_file: Path, post_dir: Path, out
             cmd += ["-ss", f"{info['audio_offset_sec']:.3f}", "-i", str(info["audio_file"])]
         else:
             cmd += ["-i", str(info["audio_file"])]
-        cmd += ["-c:v", "copy", "-c:a", audio_codec, "-shortest"]
+        cmd += ["-c:v", "copy", "-c:a", audio_codec]
+        # -shortest must only trim when the AUDIO drives pacing (normal/rolling:
+        # audio is the sync master, video fits it). Timelapse video is paced at
+        # capture_fps and is LONGER than the audio window by design — -shortest
+        # there silently drops frames (verified 2026-12-09: 391/1028 lost).
+        video_dur = info.get("video_duration_sec") or 0.0
+        audio_dur = info.get("audio_duration_sec") or 0.0
+        if not (video_dur > audio_dur > 0):
+            cmd.append("-shortest")
     else:
         output = post_dir / out_name.replace("_with_audio", "_video_only")
         cmd += ["-c:v", "copy"]
