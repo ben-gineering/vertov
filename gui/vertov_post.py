@@ -232,11 +232,13 @@ def render_proxy(take_dir: Path) -> Path:
     cinepi_dir = Path(info["cinepi_dir"])
     post_dir = ensure_post_dir(take_dir)
     proxy = post_dir / "proxy.mp4"
+    first_dng = min(cinepi_dir.glob("*.dng"))
+    dng_seq = cinepi_dir / f"{first_dng.stem.rsplit('_', 1)[0]}_%09d.dng"
     run([
         "ffmpeg", "-y",
         "-framerate", f"{info['effective_fps']:.6f}",
-        "-pattern_type", "glob",
-        "-i", str(cinepi_dir / "*.dng"),
+        "-start_number", "0",
+        "-i", str(dng_seq),
         "-vf", "scale=1920:-2",
         "-c:v", "libx264",
         "-preset", "ultrafast",
@@ -256,11 +258,13 @@ def render_lossless(take_dir: Path) -> Path:
     cinepi_dir = Path(info["cinepi_dir"])
     post_dir = ensure_post_dir(take_dir)
     lossless = post_dir / "lossless.mkv"
+    first_dng = min(cinepi_dir.glob("*.dng"))
+    dng_seq = cinepi_dir / f"{first_dng.stem.rsplit('_', 1)[0]}_%09d.dng"
     run([
         "ffmpeg", "-y",
         "-framerate", f"{info['effective_fps']:.6f}",
-        "-pattern_type", "glob",
-        "-i", str(cinepi_dir / "*.dng"),
+        "-start_number", "0",
+        "-i", str(dng_seq),
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-qp", "0",
@@ -435,8 +439,8 @@ def render_quality(take_dir: Path, *, jobs: int = 0, develop_dir: Path | None = 
     run([
         "ffmpeg", "-y",
         "-framerate", f"{info['effective_fps']:.6f}",
-        "-pattern_type", "glob",
-        "-i", str(develop_dir / "*.png"),
+        "-start_number", "0",
+        "-i", str(develop_dir / "%09d.png"),
         "-vf", filter_chain,
         "-c:v", "libx264",
         "-preset", "medium",
