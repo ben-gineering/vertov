@@ -33,7 +33,10 @@ def find_cinepi_dir(take_dir: Path) -> Path | None:
     """Subset takes: video leg may be absent (audio-only take) — return None then."""
     matches = [p for p in take_dir.iterdir() if p.is_dir() and p.name.startswith("cinepi_main_")]
     if len(matches) > 1:
-        raise RuntimeError(f"expected at most one cinepi directory in {take_dir}, found {len(matches)}")
+        raise RuntimeError(
+            f"expected at most one cinepi directory in {take_dir}, found {len(matches)} "
+            f"— if these are SSD fragmentation shards, run: vertov_post.py merge_cinepi {take_dir}"
+        )
     if not matches:
         return None
     cinepi_dir = matches[0]
@@ -535,10 +538,47 @@ def cmd_lossless(args):
     print(mux_audio_lossless(Path(args.take_dir)))
 
 
+def cmd_merge_cinepi(args):
+    """Merge fragmented cinemate dirs (SSD hiccup fallout) into the largest one.
+
+    A flaky SSD makes cinemate open a fresh folder per failed write, turning one
+    take into dozens of 1-frame dirs. Dir names embed the timestamp, so lexical
+    order is chronological; all DNGs are renumbered sequentially into the largest
+    fragment (which keeps the camera wav) and the emptied fragments are removed.
+    """
+    take_dir = Path(args.take_dir)
+    frags = sorted(d for d in take_dir.glob("cinepi_main_*") if d.is_dir())
+    if len(frags) <= 1:
+        print(f"nothing to merge ({len(frags)} cinepi dir(s))")
+        return
+
+    def dngs(d: Path) -> list[Path]:
+        return sorted(d.glob("*.dng"))
+
+    target = max(frags, key=lambda f: len(dngs(f)))
+    staging = target / ".merge_staging"
+    staging.mkdir(exist_ok=True)
+    for x in dngs(target):
+        x.rename(staging / x.name)
+    ordered: list[Path] = []
+    for frag in frags:
+        src = staging if frag == target else frag
+        ordered.extend(sorted(src.glob("*.dng")))
+    for i, x in enumerate(ordered):
+        x.rename(target / f"{i:09d}.dng")
+    for frag in frags:
+        if frag != target:
+            for stray in list(frag.iterdir()):
+                shutil.move(str(stray), target / stray.name)
+            frag.rmdir()
+    staging.rmdir()
+    print(f"merged {len(frags)} fragment dirs into {target.name}: {len(ordered)} dngs renumbered")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="command", required=True)
-    for name, func in (("inspect", cmd_inspect), ("proxy", cmd_proxy), ("mux", cmd_mux), ("full", cmd_full), ("lossless", cmd_lossless), ("vse", cmd_vse)):
+    for name, func in (("inspect", cmd_inspect), ("proxy", cmd_proxy), ("mux", cmd_mux), ("full", cmd_full), ("lossless", cmd_lossless), ("vse", cmd_vse), ("merge_cinepi", cmd_merge_cinepi)):
         sp = sub.add_parser(name)
         sp.add_argument("take_dir")
         sp.set_defaults(func=func)
