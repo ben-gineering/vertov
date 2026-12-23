@@ -565,7 +565,9 @@ def cmd_merge_cinepi(args):
         src = staging if frag == target else frag
         ordered.extend(sorted(src.glob("*.dng")))
     for i, x in enumerate(ordered):
-        x.rename(target / f"{i:09d}.dng")
+        # keep the cinemate naming convention <dirname>_<index>.dng — the image2
+        # render pattern is derived from the first file's name (b93afa1)
+        x.rename(target / f"{target.name}_{i:09d}.dng")
     for frag in frags:
         if frag != target:
             for stray in list(frag.iterdir()):
