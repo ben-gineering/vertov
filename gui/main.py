@@ -354,6 +354,26 @@ def _desktop_leg_dir(cfg: DeviceConfig, take_id: str) -> Path:
     return Path(cfg.video_dir or "/media/RAW") / f"{take_id}_desktop"
 
 
+def _enc_leg_dir(cfg: DeviceConfig, take_id: str) -> Path:
+    """Encoded-recorder legs live on the Pi (vertov-rec) next to the DNG dirs."""
+    return Path(cfg.video_dir or "/media/RAW") / f"{take_id}_enc"
+
+
+async def _enc_wait_ack(rr: redis.Redis, want: str, timeout: float) -> None:
+    """Wait for vertov-rec to reach recording state `want`; surface its venc:error."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        err = (rr.get("venc:error") or "").strip()
+        if err:
+            raise RuntimeError(f"vertov-rec: {err}")
+        if (rr.get("venc:is_recording") or "0") == want:
+            return
+        await asyncio.sleep(0.2)
+    raise RuntimeError(
+        f"vertov-rec did not confirm recording={want} in {timeout:.0f}s — is vertov-rec.service running?"
+    )
+
+
 def _spawn_leg(cmd: list[str], log_path: Path) -> subprocess.Popen:
     with open(log_path, "w") as log_f:
         return subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
@@ -464,6 +484,25 @@ async def start_device(device_id: str, *, want_video: bool | None = None, want_a
             desktop_procs[device_id] = {"procs": procs, "leg_dir": str(leg_dir)}
             state.mark_seen()
             state.set_recording(True)
+        elif cfg.type is DeviceType.ENC and want_video:
+            take = active_take_manifest
+            if take is None:
+                raise RuntimeError("enc recording requires an active take")
+            leg_dir = _enc_leg_dir(cfg, take.take_id)
+            rr = _cinepi_redis(cfg)
+            state.latest_file = None  # don't carry the previous take's mp4 into this manifest entry
+            rr.set("venc:out_dir", str(leg_dir))
+            rr.set("venc:rec", "1")
+            try:
+                await _enc_wait_ack(rr, "1", 10.0)
+            except Exception:
+                rr.set("venc:rec", "0")  # don't leave a stale request that starts recording later
+                raise
+            state.mark_seen()
+            state.set_recording(True)
+            entry = take_entry(device_id)
+            if entry is not None:
+                entry.metadata["enc"] = {"leg_dir": str(leg_dir), "mp4": "main.mp4"}
         update_take_entry_from_state(device_id)
         update_device_card(device_id)
         update_master_ui()
@@ -529,6 +568,33 @@ async def stop_device(device_id: str, *, want_video: bool | None = None, want_au
             if failed:
                 detail = ", ".join(f"{n} (rc={stop_info['legs'][n]['returncode']})" for n in failed)
                 ui.notify(f"{cfg.name}: leg(s) ended with error: {detail} — see logs", type="warning")
+        elif cfg.type is DeviceType.ENC and want_video:
+            rr = _cinepi_redis(cfg)
+            was_recording = rr.get("venc:is_recording") == "1"
+            if was_recording:
+                rr.set("venc:rec", "0")
+                await _enc_wait_ack(rr, "0", 15.0)
+            state.mark_seen()
+            state.set_recording(False)
+            if was_recording:
+                last_file = rr.get("venc:last_file") or None
+                if last_file and Path(last_file).is_file():
+                    size = Path(last_file).stat().st_size
+                    state.latest_file = last_file
+                    state.ingest_status = IngestStatus.PENDING
+                    entry = take_entry(device_id)
+                    if entry is not None:
+                        enc_meta = dict(entry.metadata.get("enc") or {})
+                        enc_meta.update({
+                            "leg_dir": str(Path(last_file).parent),
+                            "mp4": "main.mp4",
+                            "file": last_file,
+                            "size_bytes": size,
+                        })
+                        entry.metadata["enc"] = enc_meta
+                        entry.ingest_status = IngestStatus.PENDING
+                else:
+                    state.set_error(f"enc take ended without an mp4: {last_file}")
         update_take_entry_from_state(device_id)
         update_device_card(device_id)
         update_master_ui()
@@ -718,6 +784,20 @@ def poll_status() -> None:
                     info_refs[cfg.id].set_text(" | ".join([cfg.type.value, cfg.role.value, cfg.host] + parts))
             elif cfg.type is DeviceType.ZYNTHIAN:
                 state.mark_seen()
+            elif cfg.type is DeviceType.ENC:
+                rr = redis.Redis(host=cfg.redis_host or CINEMATE_REDIS_HOST, port=cfg.redis_port or CINEMATE_REDIS_PORT, decode_responses=True)
+                state.mark_seen()
+                is_rec = rr.get("venc:is_recording") == "1"
+                err = (rr.get("venc:error") or "").strip() or None
+                state.actual_recording = is_rec
+                state.status = DeviceStatus.RECORDING if is_rec else (DeviceStatus.ERROR if err else DeviceStatus.IDLE)
+                state.last_error = err
+                fps = rr.get("venc:fps")
+                if fps:
+                    state.telemetry["fps"] = fps
+                if cfg.id in info_refs:
+                    parts = [p for p in [fps and f"fps: {fps}", err and f"err: {err}"] if p]
+                    info_refs[cfg.id].set_text(" | ".join([cfg.type.value, cfg.role.value, cfg.host] + parts))
             elif cfg.type is DeviceType.DESKTOP:
                 state.mark_seen()
                 info = desktop_procs.get(cfg.id)
@@ -757,7 +837,7 @@ def build_device_card(cfg: DeviceConfig) -> None:
     state = device_states[cfg.id]
     with ui.card().classes("w-80"):
         ui.label(cfg.name).classes("text-h6")
-        if cfg.type is DeviceType.CINEPI and cfg.mjpeg_url:
+        if cfg.mjpeg_url:
             ui.html(f'''
             <div style="position:relative;width:100%;border-radius:8px;overflow:hidden;background:#1e1e1e;min-height:180px;">
             <img src="/media/stream/{cfg.id}"
@@ -796,7 +876,7 @@ def build_device_card(cfg: DeviceConfig) -> None:
                       on_change=lambda e, did=cfg.id: set_arm(did, "video", e.value)).props("dense")
             ui.switch("ARM A", value=state.armed_audio,
                       on_change=lambda e, did=cfg.id: set_arm(did, "audio", e.value)).props("dense")
-        if cfg.role in (DeviceRole.VIDEO, DeviceRole.HYBRID):
+        if cfg.type is not DeviceType.ENC and cfg.role in (DeviceRole.VIDEO, DeviceRole.HYBRID):
             with ui.row().classes("w-full items-center gap-2"):
                 ui.select(["normal", "timelapse", "rolling"], value=state.capture_mode.value,
                           on_change=lambda e, did=cfg.id: set_mode(did, e.value)).props("dense").classes("w-40")
@@ -807,7 +887,7 @@ def build_device_card(cfg: DeviceConfig) -> None:
                 if state.capture_mode is CaptureMode.NORMAL:
                     param_input_refs[cfg.id].disable()
         with ui.row().classes("w-full gap-2"):
-            rec_prefix = {DeviceType.CINEPI: "CAM", DeviceType.ZYNTHIAN: "ZYN", DeviceType.DESKTOP: "DESK"}[cfg.type]
+            rec_prefix = {DeviceType.CINEPI: "CAM", DeviceType.ZYNTHIAN: "ZYN", DeviceType.DESKTOP: "DESK", DeviceType.ENC: "ENC"}[cfg.type]
             rec_label = f"{rec_prefix} REC"
             stop_label = f"{rec_prefix} STOP"
             button_refs[cfg.id] = ui.button(rec_label, on_click=lambda did=cfg.id: device_rec(did)).props("unelevated").classes("w-full").style(IDLE_BUTTON_STYLE)
