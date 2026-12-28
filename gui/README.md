@@ -80,3 +80,42 @@ Environment=CINEMATE_MJPEG_URL=http://192.168.1.100:8000/stream
 - Zynthian audio start/stop recording via OSC/CUIA
 - Live MJPEG camera preview with auto-reconnect
 - Real-time status: FPS, buffer, storage, sensor
+
+## Encoded recording (vertov-rec)
+
+`vertov_rec.py` is a vertov-native H.264 recorder for the Pi, independent of cinemate/cinepi-raw.
+It owns the camera through picamera2, software-encodes the main YUV420 stream with picamera2's
+libav encoder (the Pi 5 has no hardware video encoder) and muxes MP4 through FfmpegOutput.
+It appears in the GUI as the `pi_enc` device card (preview proxied via `/media/stream/pi_enc`).
+
+Only one process can acquire a CSI camera at a time. Stop cinemate/cinepi-raw before
+recording encoded takes — vertov-rec retries every 3 s and reports "camera unavailable"
+on `venc:error` until the camera is free.
+
+Redis contract (`venc:*`, same redis as cinemate):
+
+| Key | Writer | Meaning |
+|---|---|---|
+| `venc:rec` | GUI | requested recording state, "1"/"0" |
+| `venc:out_dir` | GUI | leg dir for the take; `main.mp4` is written inside |
+| `venc:is_recording` | recorder | actual recording state |
+| `venc:last_file` | recorder | last mp4 written |
+| `venc:fps` | recorder | nominal frame rate |
+| `venc:error` | recorder | last error, empty when healthy |
+
+Environment: `VERTOV_ENC_WIDTH`/`VERTOV_ENC_HEIGHT` (1920x1080), `VERTOV_ENC_FPS` (25),
+`VERTOV_ENC_BITRATE` (20000000), `VERTOV_ENC_PREVIEW` (1), `VERTOV_ENC_PREVIEW_PORT` (8002),
+`VERTOV_ENC_PREVIEW_SIZE` (480x270).
+
+### Install as a service
+
+```bash
+sudo ln -s /home/pi/vertov/gui/vertov-rec.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now vertov-rec
+```
+
+The service runs with the GUI venv (`gui/.venv`); it needs `picamera2` and `redis` importable
+from that interpreter. Takes land in `/media/RAW/<take_id>_enc/main.mp4`; `vertov_pull.py`
+fetches the leg dir like the desktop legs and `vertov_post.py full` remuxes `proxy.mp4`
+(faststart) + `proxy_with_audio.mp4` without any DNG develop step.

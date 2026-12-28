@@ -1,0 +1,26 @@
+[Unit]
+Description=Vertov encoded recorder (picamera2 -> H.264 MP4, venc:* redis contract)
+After=network.target redis-server.service
+
+[Service]
+ExecStart=/home/pi/vertov/gui/.venv/bin/python3 /home/pi/vertov/gui/vertov_rec.py
+WorkingDirectory=/home/pi/vertov/gui
+User=pi
+Group=pi
+Environment=CINEMATE_REDIS_HOST=localhost
+Environment=CINEMATE_REDIS_PORT=6379
+Environment=VERTOV_ENC_WIDTH=1920
+Environment=VERTOV_ENC_HEIGHT=1080
+Environment=VERTOV_ENC_FPS=25
+Environment=VERTOV_ENC_BITRATE=20000000
+Environment=VERTOV_ENC_PREVIEW=1
+Environment=VERTOV_ENC_PREVIEW_PORT=8002
+Environment=VERTOV_ENC_PREVIEW_SIZE=480x270
+SyslogIdentifier=vertov-rec
+TimeoutStopSec=15
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

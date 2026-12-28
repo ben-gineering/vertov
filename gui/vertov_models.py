@@ -13,6 +13,7 @@ class DeviceType(str, Enum):
     CINEPI = "cinepi"
     ZYNTHIAN = "zynthian"
     DESKTOP = "desktop"
+    ENC = "enc"          # vertov-native encoded recorder (vertov-rec service, venc:* redis keys)
 
 
 class DeviceRole(str, Enum):
