@@ -75,6 +75,14 @@ def find_desktop_leg(take_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+def find_enc_leg(take_dir: Path) -> dict[str, Any] | None:
+    """Encoded-recorder legs are rsynced as pi_enc_<take_id>_enc/ holding main.mp4 (vertov-rec)."""
+    for d in sorted(take_dir.iterdir()):
+        if d.is_dir() and d.name.endswith("_enc") and (d / "main.mp4").is_file():
+            return {"dir": d, "mp4": d / "main.mp4"}
+    return None
+
+
 def ffprobe_fps(path: Path) -> float | None:
     cp = run([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -92,9 +100,10 @@ def ffprobe_fps(path: Path) -> float | None:
 def detect_fps(manifest: dict[str, Any]) -> float | None:
     fps = None
     for device in manifest.get("devices", []):
-        if device.get("device_type") == "cinepi":
+        if device.get("device_type") in ("cinepi", "enc"):
             fps = device.get("metadata", {}).get("fps")
-            break
+            if fps is not None:
+                break
     return float(fps) if fps is not None else None
 
 
@@ -130,6 +139,8 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
     desktop = find_desktop_leg(take_dir)
     desktop_webcam = desktop["webcam"] if desktop else None
     desktop_mic = desktop["mic"] if desktop else None
+    enc_leg = find_enc_leg(take_dir)
+    enc_mp4 = enc_leg["mp4"] if enc_leg else None
 
     # Audio priority for the cinepi proxy: cinepi's own wav, then the zynthian leg.
     # The desktop mic never serves the cinepi proxy — it pairs with the desktop
@@ -151,7 +162,7 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
         warnings.append(
             "cinepi audio armed (intent) but no cinepi wav in the DNG dir — rendering video-only"
         )
-    if cinepi_dir is None and desktop_webcam is None and audio_file is None:
+    if cinepi_dir is None and desktop_webcam is None and enc_mp4 is None and audio_file is None:
         raise RuntimeError("take has neither a video nor an audio leg")
     mode = (entry or {}).get("capture_mode", "normal")
     params = (entry or {}).get("mode_params") or {}
@@ -162,7 +173,13 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
         raise RuntimeError(f"no dng files found in {cinepi_dir}")
     audio_duration = ffprobe_duration(audio_file) if audio_file is not None else None
 
-    if cinepi_dir is None and desktop_webcam is not None:
+    if cinepi_dir is None and enc_mp4 is not None:
+        # encoded-recorder take: fixed-fps H.264 mp4 — its own container is the truth
+        effective_fps = ffprobe_fps(enc_mp4)
+        video_duration = ffprobe_duration(enc_mp4)
+        frame_count = round(video_duration * effective_fps) if (effective_fps and video_duration) else 0
+        sync_mode = "enc_copy"
+    elif cinepi_dir is None and desktop_webcam is not None:
         # desktop-only take: the webcam mkv is the video — container-faithful copy, no fps derivation
         effective_fps = ffprobe_fps(desktop_webcam)
         video_duration = ffprobe_duration(desktop_webcam)
@@ -206,6 +223,8 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
         "cinepi_dir": str(cinepi_dir) if cinepi_dir else None,
         "desktop_webcam": str(desktop_webcam) if desktop_webcam else None,
         "desktop_mic": str(desktop_mic) if desktop_mic else None,
+        "enc_leg_dir": str(enc_leg["dir"]) if enc_leg else None,
+        "enc_mp4": str(enc_mp4) if enc_mp4 else None,
         "audio_file": str(audio_file) if audio_file else None,
         "audio_source": audio_source,
         "cinepi_audio_intent": cinepi_audio_intent,
@@ -231,7 +250,7 @@ def ensure_post_dir(take_dir: Path) -> Path:
 def render_proxy(take_dir: Path) -> Path:
     info = inspect_take(take_dir)
     if not info["cinepi_dir"]:
-        raise RuntimeError("no video leg in this take (audio-only)")
+        raise RuntimeError("no DNG video leg in this take (audio-only, or enc take — use 'mux'/'full')")
     cinepi_dir = Path(info["cinepi_dir"])
     post_dir = ensure_post_dir(take_dir)
     proxy = post_dir / "proxy.mp4"
@@ -257,7 +276,7 @@ def render_proxy(take_dir: Path) -> Path:
 def render_lossless(take_dir: Path) -> Path:
     info = inspect_take(take_dir)
     if not info["cinepi_dir"]:
-        raise RuntimeError("no video leg in this take (audio-only)")
+        raise RuntimeError("no DNG video leg in this take (audio-only, or enc take — use 'mux'/'full')")
     cinepi_dir = Path(info["cinepi_dir"])
     post_dir = ensure_post_dir(take_dir)
     lossless = post_dir / "lossless.mkv"
@@ -304,9 +323,48 @@ def _mux_video_audio(info: dict[str, Any], video_file: Path, post_dir: Path, out
     return output
 
 
+def _add_desktop_deliverables(info: dict[str, Any], post_dir: Path, metadata: dict[str, Any]) -> None:
+    """Mixed takes: carry the desktop legs into post/ so everything ships together."""
+    for key, name in (("desktop_webcam", "webcam.mkv"), ("desktop_mic", "mic.wav")):
+        src = info.get(key)
+        if not src:
+            continue
+        dst = post_dir / name
+        if Path(src).resolve() != dst.resolve():
+            run(["cp", src, str(dst)])
+        metadata[f"{key}_src"] = src
+        metadata[key] = str(dst)
+    # the desktop mic pairs with the desktop video, never with the main proxy —
+    # give the desktop legs their own deliverable
+    webcam_out = None
+    if info.get("desktop_webcam") and info.get("desktop_mic"):
+        webcam_proxy = post_dir / "webcam.mp4"
+        run(["ffmpeg", "-y", "-i", info["desktop_webcam"], "-c", "copy",
+             "-movflags", "+faststart", "-f", "mp4", str(webcam_proxy)])
+        desktop_info = info | {"audio_file": info["desktop_mic"], "audio_offset_sec": 0.0}
+        webcam_out = _mux_video_audio(desktop_info, webcam_proxy, post_dir, "webcam_with_audio.mp4", "aac")
+    metadata["webcam_with_audio"] = str(webcam_out) if webcam_out else None
+
+
 def mux_audio(take_dir: Path) -> Path:
     info = inspect_take(take_dir)
     post_dir = ensure_post_dir(take_dir)
+    if not info["cinepi_dir"] and info.get("enc_mp4"):
+        # encoded-recorder take: the mp4 IS the video — container-faithful remux, attach audio
+        proxy = post_dir / "proxy.mp4"
+        run(["ffmpeg", "-y", "-i", info["enc_mp4"], "-c", "copy",
+             "-movflags", "+faststart", "-f", "mp4", str(proxy)])
+        output = _mux_video_audio(info, proxy, post_dir, "proxy_with_audio.mp4", "aac")
+        metadata = info | {
+            "proxy": str(proxy),
+            "proxy_with_audio": str(output),
+            "sync_mode": info["sync_mode"],
+        }
+        _add_desktop_deliverables(info, post_dir, metadata)
+        for w in info.get("warnings", []):
+            print(f"WARNING: {w}")
+        (post_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        return output
     if not info["cinepi_dir"] and info["desktop_webcam"]:
         # desktop-only take: the webcam mkv IS the video — container-faithful remux, attach audio
         proxy = post_dir / "proxy.mp4"
@@ -337,28 +395,9 @@ def mux_audio(take_dir: Path) -> Path:
         "proxy_with_audio": str(output),
         "sync_mode": info["sync_mode"],
     }
-    # mixed takes: carry the desktop legs into post/ so everything ships together
-    for key, name in (("desktop_webcam", "webcam.mkv"), ("desktop_mic", "mic.wav")):
-        src = info.get(key)
-        if not src:
-            continue
-        dst = post_dir / name
-        if Path(src).resolve() != dst.resolve():
-            run(["cp", src, str(dst)])
-        metadata[f"{key}_src"] = src
-        metadata[key] = str(dst)
-    # the desktop mic pairs with the desktop video, never with the cinepi proxy —
-    # give the desktop legs their own deliverable
-    webcam_out = None
-    if info.get("desktop_webcam") and info.get("desktop_mic"):
-        webcam_proxy = post_dir / "webcam.mp4"
-        run(["ffmpeg", "-y", "-i", info["desktop_webcam"], "-c", "copy",
-             "-movflags", "+faststart", "-f", "mp4", str(webcam_proxy)])
-        desktop_info = info | {"audio_file": info["desktop_mic"], "audio_offset_sec": 0.0}
-        webcam_out = _mux_video_audio(desktop_info, webcam_proxy, post_dir, "webcam_with_audio.mp4", "aac")
+    _add_desktop_deliverables(info, post_dir, metadata)
     for w in info.get("warnings", []):
         print(f"WARNING: {w}")
-    metadata["webcam_with_audio"] = str(webcam_out) if webcam_out else None
     (post_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     return output
 
@@ -367,7 +406,7 @@ def mux_audio_lossless(take_dir: Path) -> Path:
     info = inspect_take(take_dir)
     post_dir = ensure_post_dir(take_dir)
     if not info["cinepi_dir"]:
-        raise RuntimeError("no video leg in this take (audio-only)")
+        raise RuntimeError("no DNG video leg in this take (audio-only, or enc take — use 'mux'/'full')")
     lossless = post_dir / "lossless.mkv"
     if not lossless.exists():
         render_lossless(take_dir)
@@ -428,7 +467,7 @@ def render_quality(take_dir: Path, *, jobs: int = 0, develop_dir: Path | None = 
     """Full-quality render: ImageMagick/libraw develop -> 16-bit encode -> BT.709."""
     info = inspect_take(take_dir)
     if not info["cinepi_dir"]:
-        raise RuntimeError("no video leg in this take (audio-only)")
+        raise RuntimeError("no DNG video leg in this take (audio-only, or enc take — use 'mux'/'full')")
     im_bin = shutil.which("magick") or shutil.which("convert")
     if im_bin is None:
         raise RuntimeError("quality render needs ImageMagick (magick/convert with DNG support) — install it or use the fast preview")

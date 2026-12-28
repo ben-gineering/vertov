@@ -101,15 +101,22 @@ def remote_find_dir_candidates(user: str, host: str, remote_dir: str) -> list[di
         if not line.strip():
             continue
         ts_raw, path = line.split("\t", 1)
-        # desktop recorder legs live in the same video_dir but belong to the desktop device,
-        # never to the cinepi candidate match (their mtimes overlap adjacent takes)
-        if path.rstrip("/").endswith("_desktop"):
+        # desktop/enc recorder legs live in the same video_dir but belong to their own
+        # devices, never to the cinepi candidate match (their mtimes overlap adjacent takes)
+        if path.rstrip("/").endswith(("_desktop", "_enc")):
             continue
         items.append({"ts": float(ts_raw), "path": path})
     return items
 
 
 def choose_candidates(manifest: dict[str, Any], device: dict[str, Any], device_cfg: dict[str, Any], ingest_cfg: dict[str, Any]) -> list[str]:
+    if device_cfg["type"] == "enc":
+        # enc legs are recorded by vertov-rec on the Pi; the manifest names the leg dir
+        meta = ((device.get("metadata") or {}).get("enc") or {})
+        leg_dir = meta.get("leg_dir")
+        if leg_dir:
+            return [leg_dir]
+        return [device["output_file"]] if device.get("output_file") else []
     if device.get("output_file"):
         return [device["output_file"]]
     start = parse_ts(device.get("started_at") or manifest.get("started_at"))
@@ -241,6 +248,21 @@ def ingest_from_manifest(manifest: dict[str, Any], devices_cfg: dict[str, Any], 
                 if not dry_run:
                     local_path.mkdir(parents=True, exist_ok=True)
                 fetch_remote_path(user, host, leg_dir.rstrip("/") + "/", local_path, dry_run)
+                entry["remote_dir"] = leg_dir
+                entry["local_files"].append(str(local_path))
+                entry["status"] = "copied"
+                report["devices"].append(entry)
+                continue
+            if cfg["type"] == "enc":
+                # enc leg dir is named in the manifest (vertov-rec wrote main.mp4 inside it)
+                meta = ((device.get("metadata") or {}).get("enc") or {})
+                leg_dir = meta.get("leg_dir")
+                if not leg_dir:
+                    raise RuntimeError("enc leg_dir not recorded in manifest (recording never started?)")
+                local_path = take_dir / f"{device_id}_{Path(leg_dir).name}"
+                if not dry_run:
+                    local_path.mkdir(parents=True, exist_ok=True)
+                fetch_remote_path(cfg["ssh_user"], cfg["host"], leg_dir.rstrip("/") + "/", local_path, dry_run)
                 entry["remote_dir"] = leg_dir
                 entry["local_files"].append(str(local_path))
                 entry["status"] = "copied"
