@@ -12,8 +12,12 @@ http://127.0.0.1:8002/stream for the GUI's device card (server-side proxy).
 Redis contract (same redis as cinemate; all keys prefixed "venc:"):
   venc:rec            "1"/"0"  requested recording state     (written by GUI)
   venc:out_dir        path     leg dir for the take; main.mp4 is written in it (GUI)
+  venc:mode           normal|timelapse|rolling              (GUI)
+  venc:mode_param     interval s for timelapse / window s for rolling, else 0 (GUI)
+  venc:audio          "1"/"0"  record audio.wav alongside    (GUI)
   venc:is_recording   "1"/"0"  actual recording state        (written here)
   venc:last_file      path     last mp4 written              (written here)
+  venc:last_span_s    float    kept span of a rolling take   (written here)
   venc:fps            str      nominal frame rate            (written here)
   venc:error          str      last error, "" when healthy   (written here)
 
@@ -24,6 +28,7 @@ Environment:
   VERTOV_ENC_PREVIEW                    "1"/"0" MJPEG preview (1)
   VERTOV_ENC_PREVIEW_PORT               preview HTTP port (8002)
   VERTOV_ENC_PREVIEW_SIZE               preview size (480x270)
+  VERTOV_ENC_AUDIO_DEVICE               ALSA capture device for audio.wav
   CINEMATE_REDIS_HOST / CINEMATE_REDIS_PORT (as the GUI)
 """
 from __future__ import annotations
@@ -32,6 +37,7 @@ import io
 import logging
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -47,8 +53,14 @@ KEY_REC = "venc:rec"
 KEY_IS_REC = "venc:is_recording"
 KEY_OUT_DIR = "venc:out_dir"
 KEY_LAST_FILE = "venc:last_file"
+KEY_LAST_SPAN = "venc:last_span_s"
+KEY_MODE = "venc:mode"
+KEY_MODE_PARAM = "venc:mode_param"
+KEY_AUDIO = "venc:audio"
 KEY_FPS = "venc:fps"
 KEY_ERROR = "venc:error"
+
+DEFAULT_AUDIO_DEVICE = "plughw:CARD=II,DEV=0"
 
 
 class _FrameBuffer(io.BufferedIOBase):
@@ -108,7 +120,8 @@ def _start_preview_server(port: int, buf: _FrameBuffer) -> server.ThreadingHTTPS
 
 class Recorder:
     def __init__(self, r: redis.Redis, width: int, height: int, fps: float, bitrate: int,
-                 preview: bool, preview_port: int, preview_size: tuple[int, int]) -> None:
+                 preview: bool, preview_port: int, preview_size: tuple[int, int],
+                 audio_device: str = DEFAULT_AUDIO_DEVICE) -> None:
         self.r = r
         self.width = width
         self.height = height
@@ -117,12 +130,16 @@ class Recorder:
         self.preview = preview
         self.preview_port = preview_port
         self.preview_size = preview_size
+        self.audio_device = audio_device
         self.cam = None
         self.h264 = None
         self.recording = False
         self.out_file: Path | None = None
         self.preview_buf: _FrameBuffer | None = None
         self.preview_started = False
+        self.mode = "normal"
+        self.window_s = 0.0
+        self.audio_proc: subprocess.Popen | None = None
 
     # -- camera ownership ----------------------------------------------------
     def _acquire(self) -> None:
@@ -168,18 +185,49 @@ class Recorder:
         out_dir_raw = (self.r.get(KEY_OUT_DIR) or "").strip()
         if not out_dir_raw:
             raise RuntimeError("venc:out_dir is not set")
+        mode = (self.r.get(KEY_MODE) or "normal").strip() or "normal"
+        try:
+            param = float(self.r.get(KEY_MODE_PARAM) or 0.0)
+        except ValueError:
+            param = 0.0
+        want_audio = self.r.get(KEY_AUDIO) == "1"
         out_dir = Path(out_dir_raw)
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_file = out_dir / "main.mp4"
+
+        self.mode = mode
+        self.window_s = 0.0
+        if mode == "timelapse":
+            interval = max(0.2, param or 1.0)
+            self.cam.set_controls({"FrameRate": 1.0 / interval})
+            log.info("timelapse: %.2f s interval (%.3f fps)", interval, 1.0 / interval)
+        elif mode == "rolling":
+            self.window_s = max(10.0, param or 600.0)
+
+        out_file = out_dir / ("session.mp4" if mode == "rolling" else "main.mp4")
         encoder = H264Encoder(bitrate=self.bitrate)
         output = FfmpegOutput(str(out_file))
         self.cam.start_encoder(encoder, output, name="main")
         self.h264 = encoder
         self.out_file = out_file
         self.recording = True
+        if want_audio:
+            try:
+                self._start_audio(out_dir / "audio.wav")
+            except Exception:
+                # do not leave a video-only take recording when the mic failed
+                try:
+                    self.cam.stop_encoder(self.h264)
+                except Exception:
+                    pass
+                self.h264 = None
+                self.recording = False
+                if mode == "timelapse":
+                    self._restore_fps()
+                raise
+        self.r.set(KEY_LAST_SPAN, "0")
         self.r.set(KEY_LAST_FILE, str(out_file))
         self.r.set(KEY_IS_REC, "1")
-        log.info("recording -> %s", out_file)
+        log.info("recording [%s] -> %s (audio=%s)", mode, out_file, want_audio)
 
     def _stop_recording(self) -> None:
         try:
@@ -189,8 +237,13 @@ class Recorder:
             log.exception("encoder stop failed")
         self.h264 = None
         self.recording = False
-        self.r.set(KEY_IS_REC, "0")
+        self._stop_audio()
+        if self.mode == "timelapse":
+            self._restore_fps()
         p = self.out_file
+        if self.mode == "rolling" and p is not None:
+            p = self._finalize_rolling(p)
+            self.out_file = p
         if p is not None and p.exists():
             size = p.stat().st_size
             log.info("stopped: %s (%d bytes)", p, size)
@@ -198,6 +251,79 @@ class Recorder:
                 self.r.set(KEY_ERROR, f"mp4 too small after stop ({size} bytes): {p}")
         elif p is not None:
             self.r.set(KEY_ERROR, f"mp4 missing after stop: {p}")
+        self.r.set(KEY_LAST_FILE, str(p) if p is not None else "")
+        self.r.set(KEY_IS_REC, "0")
+
+    def _restore_fps(self) -> None:
+        if self.cam is None:
+            return
+        try:
+            self.cam.set_controls({"FrameRate": float(self.fps)})
+        except Exception:
+            log.exception("frame rate restore failed")
+
+    # -- audio (parallel ALSA wav, like the cinepi cam0.wav) ------------------
+    def _start_audio(self, wav_path: Path) -> None:
+        log_path = wav_path.with_suffix(".log")
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+               "-f", "alsa", "-ac", "1", "-ar", "48000",
+               "-i", self.audio_device, "-c:a", "pcm_s16le", str(wav_path)]
+        with open(log_path, "wb") as lf:
+            self.audio_proc = subprocess.Popen(cmd, stdout=lf, stderr=lf)
+        time.sleep(0.2)
+        if self.audio_proc.poll() is not None:
+            tail = ""
+            try:
+                tail = log_path.read_text(errors="replace").strip()[-200:]
+            except OSError:
+                pass
+            self.audio_proc = None
+            raise RuntimeError(f"audio capture failed ({self.audio_device}): {tail}")
+
+    def _stop_audio(self) -> None:
+        proc = self.audio_proc
+        self.audio_proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        log.info("audio stopped: rc=%s", proc.returncode)
+
+    # -- rolling (reverse capture): keep only the last window_s ---------------
+    def _finalize_rolling(self, session: Path) -> Path:
+        main = session.with_name("main.mp4")
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+               "-sseof", f"-{self.window_s + 1.0:.1f}", "-i", str(session),
+               "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(main)]
+        cp = subprocess.run(cmd, capture_output=True, text=True)
+        span = 0.0
+        if cp.returncode == 0 and main.exists():
+            cp2 = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", str(main)],
+                capture_output=True, text=True)
+            try:
+                span = float(cp2.stdout.strip())
+            except ValueError:
+                span = 0.0
+        if span <= 0:
+            self.r.set(KEY_ERROR, f"rolling trim failed ({cp.stderr.strip()[-200:]}) — kept session.mp4")
+            return session
+        self.r.set(KEY_LAST_SPAN, f"{span:.3f}")
+        try:
+            session.unlink()
+        except OSError:
+            pass
+        log.info("rolling: kept %.2f s -> %s", span, main)
+        return main
 
     # -- loops ----------------------------------------------------------------
     def _serve(self, stop_evt: threading.Event) -> None:
@@ -263,6 +389,7 @@ def main() -> int:
     except ValueError:
         fps = 25.0
     bitrate = _env_int("VERTOV_ENC_BITRATE", 20_000_000)
+    audio_device = os.environ.get("VERTOV_ENC_AUDIO_DEVICE", DEFAULT_AUDIO_DEVICE)
     preview = os.environ.get("VERTOV_ENC_PREVIEW", "1") != "0"
     preview_port = _env_int("VERTOV_ENC_PREVIEW_PORT", 8002)
     size_raw = os.environ.get("VERTOV_ENC_PREVIEW_SIZE", "480x270").lower()
@@ -288,7 +415,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
 
-    return Recorder(r, width, height, fps, bitrate, preview, preview_port, (pw, ph)).run(stop_evt)
+    return Recorder(r, width, height, fps, bitrate, preview, preview_port, (pw, ph),
+                    audio_device=audio_device).run(stop_evt)
 
 
 if __name__ == "__main__":
