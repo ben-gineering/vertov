@@ -3,7 +3,12 @@ Description=Vertov encoded recorder (picamera2 -> H.264 MP4, venc:* redis contra
 After=network.target redis-server.service
 
 [Service]
-ExecStart=/home/pi/vertov/gui/.venv/bin/python3 /home/pi/vertov/gui/vertov_rec.py
+# apt python3-picamera2 (system interpreter, apt python3-redis). NOT the GUI venv.
+ExecStart=/usr/bin/python3 /home/pi/vertov/gui/vertov_rec.py
+# cinemate installs its libcamera fork to /usr/local (0.5.0 ABI); apt python3-libcamera
+# is built against the distro libcamera 0.5.2. Pin this process to the distro libs so
+# the python bindings load; cinepi-raw/cinemate keep using the fork untouched.
+Environment=LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu
 WorkingDirectory=/home/pi/vertov/gui
 User=pi
 Group=pi

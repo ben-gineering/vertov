@@ -115,7 +115,10 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now vertov-rec
 ```
 
-The service runs with the GUI venv (`gui/.venv`); it needs `picamera2` and `redis` importable
-from that interpreter. Takes land in `/media/RAW/<take_id>_enc/main.mp4`; `vertov_pull.py`
-fetches the leg dir like the desktop legs and `vertov_post.py full` remuxes `proxy.mp4`
-(faststart) + `proxy_with_audio.mp4` without any DNG develop step.
+The service runs on `/usr/bin/python3` (apt `python3-picamera2` + `python3-redis`), not the
+GUI venv. cinemate installs its libcamera fork to `/usr/local`; apt `python3-libcamera` is
+built against the distro libcamera 0.5.2 and will not load against the fork — the unit pins
+`LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu` so this process uses the distro libs while
+cinepi-raw/cinemate keep the fork. Takes land in `/media/RAW/<take_id>_enc/main.mp4`;
+`vertov_pull.py` fetches the leg dir like the desktop legs and `vertov_post.py full` remuxes
+`proxy.mp4` (faststart) + `proxy_with_audio.mp4` without any DNG develop step.
