@@ -1,6 +1,7 @@
 [Unit]
 Description=Vertov encoded recorder (picamera2 -> H.264 MP4, venc:* redis contract)
 After=network.target redis-server.service
+StartLimitIntervalSec=0
 
 [Service]
 # apt python3-picamera2 (system interpreter, apt python3-redis). NOT the GUI venv.
@@ -24,8 +25,10 @@ Environment=VERTOV_ENC_PREVIEW_SIZE=480x270
 SyslogIdentifier=vertov-rec
 TimeoutStopSec=15
 KillSignal=SIGTERM
+# exit-on-busy: a failed Picamera2() init wedges the camera object in-process, so the
+# recorder exits(1) while the camera is held by cinemate and systemd retries with fresh state
 Restart=on-failure
-RestartSec=3
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target

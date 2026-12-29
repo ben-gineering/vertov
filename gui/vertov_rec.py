@@ -218,30 +218,32 @@ class Recorder:
         if self.recording:
             self._stop_recording()
 
-    def run(self, stop_evt: threading.Event) -> None:
-        while not stop_evt.is_set():
-            try:
-                self._acquire()
-            except Exception as exc:
-                log.warning("camera unavailable: %s", exc)
-                self.r.set(KEY_IS_REC, "0")
-                self.r.set(KEY_ERROR, f"camera unavailable ({exc}) — stop cinemate/cinepi-raw to free the camera")
-                stop_evt.wait(3.0)
-                continue
-            self.r.set(KEY_ERROR, "")
-            # drop any stale request from before we owned the camera (a failed GUI start
-            # must not fire a recording as soon as the camera becomes free)
-            self.r.set(KEY_REC, "0")
-            try:
-                self._serve(stop_evt)
-            except Exception as exc:
-                log.exception("recorder loop error")
-                self.r.set(KEY_ERROR, str(exc))
-            finally:
-                self._release()
-                self.r.set(KEY_IS_REC, "0")
-            if not stop_evt.is_set():
-                stop_evt.wait(2.0)
+    def run(self, stop_evt: threading.Event) -> int:
+        # One acquire attempt per process: a failed Picamera2() init leaves the libcamera
+        # Camera object wedged in-process ("Camera in Configured state trying acquire()"),
+        # so retrying here never recovers. Exit non-zero instead; systemd restarts us
+        # with fresh camera state after RestartSec (5 s) while the camera is busy.
+        try:
+            self._acquire()
+        except Exception as exc:
+            log.warning("camera unavailable: %s", exc)
+            self.r.set(KEY_IS_REC, "0")
+            self.r.set(KEY_ERROR, f"camera unavailable ({exc}) — stop cinemate/cinepi-raw to free the camera")
+            return 1
+        self.r.set(KEY_ERROR, "")
+        # drop any stale request from before we owned the camera (a failed GUI start
+        # must not fire a recording as soon as the camera becomes free)
+        self.r.set(KEY_REC, "0")
+        try:
+            self._serve(stop_evt)
+            return 0
+        except Exception as exc:
+            log.exception("recorder loop error")
+            self.r.set(KEY_ERROR, str(exc))
+            return 1
+        finally:
+            self._release()
+            self.r.set(KEY_IS_REC, "0")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -252,6 +254,8 @@ def _env_int(name: str, default: int) -> int:
 
 
 def main() -> int:
+    # picamera2 spams INFO per frame-less init; keep our log readable
+    logging.getLogger("picamera2").setLevel(logging.WARNING)
     width = _env_int("VERTOV_ENC_WIDTH", 1920)
     height = _env_int("VERTOV_ENC_HEIGHT", 1080)
     try:
@@ -284,8 +288,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
 
-    Recorder(r, width, height, fps, bitrate, preview, preview_port, (pw, ph)).run(stop_evt)
-    return 0
+    return Recorder(r, width, height, fps, bitrate, preview, preview_port, (pw, ph)).run(stop_evt)
 
 
 if __name__ == "__main__":
