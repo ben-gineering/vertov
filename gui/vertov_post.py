@@ -141,14 +141,17 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
     desktop_mic = desktop["mic"] if desktop else None
     enc_leg = find_enc_leg(take_dir)
     enc_mp4 = enc_leg["mp4"] if enc_leg else None
+    enc_wav = next(iter(sorted(enc_leg["dir"].glob("*.wav"))), None) if enc_leg else None
 
-    # Audio priority for the cinepi proxy: cinepi's own wav, then the zynthian leg.
+    # Audio priority for the cinepi proxy: the camera's own wav, then the zynthian leg.
     # The desktop mic never serves the cinepi proxy — it pairs with the desktop
     # webcam leg (own mux). Exception: audio-only takes, where the desktop mic IS
     # the take (no cinepi video, no webcam).
     warnings: list[str] = []
     if cinepi_wav is not None:
         audio_file, audio_source = cinepi_wav, "cinepi"
+    elif enc_wav is not None:
+        audio_file, audio_source = enc_wav, "enc"
     elif zynthian_wav is not None:
         audio_file, audio_source = zynthian_wav, "zynthian"
     elif desktop_webcam is None and desktop_mic is not None:
@@ -156,9 +159,12 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
     else:
         audio_file, audio_source = None, None
 
-    entry = next((d for d in manifest.get("devices", []) if d.get("device_type") == "cinepi"), None)
+    entry = next((d for d in manifest.get("devices", []) if d.get("device_type") in ("cinepi", "enc")), None)
     cinepi_audio_intent = bool((entry or {}).get("armed_audio"))
-    if cinepi_audio_intent and cinepi_wav is None and cinepi_dir is not None:
+    if entry is not None and entry.get("device_type") == "enc":
+        if cinepi_audio_intent and enc_wav is None and enc_leg is not None:
+            warnings.append("enc audio armed (intent) but no wav in the enc leg dir — rendering video-only")
+    elif cinepi_audio_intent and cinepi_wav is None and cinepi_dir is not None:
         warnings.append(
             "cinepi audio armed (intent) but no cinepi wav in the DNG dir — rendering video-only"
         )
@@ -177,8 +183,14 @@ def inspect_take(take_dir: Path) -> dict[str, Any]:
         # encoded-recorder take: fixed-fps H.264 mp4 — its own container is the truth
         effective_fps = ffprobe_fps(enc_mp4)
         video_duration = ffprobe_duration(enc_mp4)
+        if mode == "timelapse":
+            # sparse wallclock frames: sparse-frame r_frame_rate is unreliable, the manifest's
+            # capture_fps is the intended pacing (video stays real-time like the cinepi TL path)
+            cap = params.get("capture_fps")
+            if cap:
+                effective_fps = float(cap)
         frame_count = round(video_duration * effective_fps) if (effective_fps and video_duration) else 0
-        sync_mode = "enc_copy"
+        sync_mode = "tail" if mode == "rolling" else "enc_copy"
     elif cinepi_dir is None and desktop_webcam is not None:
         # desktop-only take: the webcam mkv is the video — container-faithful copy, no fps derivation
         effective_fps = ffprobe_fps(desktop_webcam)
