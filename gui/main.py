@@ -386,6 +386,24 @@ def _systemd_active(unit: str) -> str:
         return "unknown"
 
 
+_cinemate_checked = 0.0
+_cinemate_active_cache = True
+
+
+def _cinemate_service_active() -> bool:
+    """Cached (3 s) systemd check: is the RAW stack (cinemate-autostart) running?
+
+    In ENC mode the CinePi Redis keys are stale leftovers (e.g. is_recording=1 from a
+    killed cinemate) — callers must not trust them when this is False.
+    """
+    global _cinemate_checked, _cinemate_active_cache
+    now = time.monotonic()
+    if now - _cinemate_checked > 3.0:
+        _cinemate_active_cache = _systemd_active("cinemate-autostart") == "active"
+        _cinemate_checked = now
+    return _cinemate_active_cache
+
+
 def _recorder_mode_now() -> str:
     """Which recorder owns the camera: vertov-rec (ENC) or cinemate-autostart (RAW)."""
     if _systemd_active("vertov-rec") == "active":
@@ -428,6 +446,15 @@ def set_recorder_mode(target: str) -> None:
         if cp.returncode != 0:
             ui.notify(f"{' '.join(cmd)}: {(cp.stderr or cp.stdout).strip()}", type="negative")
             return
+    if target == "enc":
+        # cinemate is dead: its Redis keys are stale leftovers (is_recording can stay "1"
+        # when the unit is killed) — clear the record flag so nothing trusts it
+        try:
+            r = redis.Redis(host=CINEMATE_REDIS_HOST, port=CINEMATE_REDIS_PORT, decode_responses=True)
+            r.set("is_recording", "0")
+            r.publish("cp_controls", "is_recording")
+        except Exception:
+            pass
     ui.notify(f"recorder mode → {target.upper()}")
     update_recorder_mode_label(force=True)
 
@@ -498,6 +525,11 @@ async def start_device(device_id: str, *, want_video: bool | None = None, want_a
     try:
         state.command("start_record", True)
         if cfg.type is DeviceType.CINEPI and want_video:
+            if not _cinemate_service_active():
+                # writing is_recording=1 into the void would leave a phantom 'recording' card
+                raise RuntimeError(
+                    "cinemate is not running (recorder mode is ENC) — switch the recorder to RAW first"
+                )
             rr = _cinepi_redis(cfg)
             mode = state.capture_mode
             if mode is CaptureMode.TIMELAPSE:
@@ -597,7 +629,20 @@ async def stop_device(device_id: str, *, want_video: bool | None = None, want_au
     if want_audio is None:
         want_audio = cfg.role in (DeviceRole.AUDIO, DeviceRole.HYBRID)
     try:
+        # STOP must reach any device the GUI believes busy, even with its arm flags off:
+        # the arm set is frozen per take, and a stale recorder state (e.g. cinepi
+        # is_recording=1 left behind when cinemate was killed) would otherwise stick
+        # the card on 'recording' forever — STOP would be a silent no-op.
+        was_busy = state.actual_recording or state.desired_recording
         state.command("stop_record", False)
+        if was_busy:
+            if cfg.role in (DeviceRole.VIDEO, DeviceRole.HYBRID):
+                want_video = True
+            if cfg.role in (DeviceRole.AUDIO, DeviceRole.HYBRID):
+                want_audio = True
+        if cfg.type is not DeviceType.DESKTOP and not (want_video or want_audio):
+            # nothing to stop on this device — ack right away instead of sticking on 'stopping'
+            state.set_recording(False)
         if cfg.type is DeviceType.CINEPI and want_video:
             rr = _cinepi_redis(cfg)
             rr.set("is_recording", "0")
@@ -852,24 +897,36 @@ def poll_status() -> None:
             if cfg.type is DeviceType.CINEPI:
                 redis_host = cfg.redis_host or CINEMATE_REDIS_HOST
                 redis_port = cfg.redis_port or CINEMATE_REDIS_PORT
-                rr = redis.Redis(host=redis_host, port=redis_port, decode_responses=True)
-                is_rec = rr.get("is_recording") == "1"
                 state.mark_seen()
-                state.actual_recording = is_rec
-                state.status = DeviceStatus.RECORDING if is_rec else DeviceStatus.IDLE
-                if cfg.id in info_refs:
-                    fps = rr.get("fps_actual")
-                    buf = rr.get("buffer")
-                    space = rr.get("space_left")
-                    sensor = rr.get("sensor")
-                    state.telemetry.update({
-                        "sensor": sensor,
-                        "fps": fps,
-                        "buffer": buf,
-                        "space_left_gb": space,
-                    })
-                    parts = [p for p in [sensor and f"sensor: {sensor}", fps and f"fps: {fps}", buf and f"buffer: {buf}", space and f"space: {space}GB"] if p]
-                    info_refs[cfg.id].set_text(" | ".join([cfg.type.value, cfg.role.value, cfg.host] + parts))
+                if not _cinemate_service_active():
+                    # RAW stack stopped (ENC mode owns the camera): CinePi Redis keys are
+                    # stale leftovers — never report the CINEPI device as recording
+                    state.actual_recording = False
+                    state.status = DeviceStatus.UNKNOWN
+                    state.last_error = None
+                    state.telemetry = {}
+                    if cfg.id in info_refs:
+                        info_refs[cfg.id].set_text(
+                            " | ".join([cfg.type.value, cfg.role.value, cfg.host, "cinemate stopped (ENC mode)"])
+                        )
+                else:
+                    rr = redis.Redis(host=redis_host, port=redis_port, decode_responses=True)
+                    is_rec = rr.get("is_recording") == "1"
+                    state.actual_recording = is_rec
+                    state.status = DeviceStatus.RECORDING if is_rec else DeviceStatus.IDLE
+                    if cfg.id in info_refs:
+                        fps = rr.get("fps_actual")
+                        buf = rr.get("buffer")
+                        space = rr.get("space_left")
+                        sensor = rr.get("sensor")
+                        state.telemetry.update({
+                            "sensor": sensor,
+                            "fps": fps,
+                            "buffer": buf,
+                            "space_left_gb": space,
+                        })
+                        parts = [p for p in [sensor and f"sensor: {sensor}", fps and f"fps: {fps}", buf and f"buffer: {buf}", space and f"space: {space}GB"] if p]
+                        info_refs[cfg.id].set_text(" | ".join([cfg.type.value, cfg.role.value, cfg.host] + parts))
             elif cfg.type is DeviceType.ZYNTHIAN:
                 state.mark_seen()
             elif cfg.type is DeviceType.ENC:
