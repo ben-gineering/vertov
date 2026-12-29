@@ -663,13 +663,16 @@ async def stop_device(device_id: str, *, want_video: bool | None = None, want_au
                         entry.metadata["enc"] = enc_meta
                         entry.ingest_status = IngestStatus.PENDING
                     if entry is not None and entry.capture_mode == "rolling":
-                        # the recorder kept only the last window: rewrite started_at to the kept span
+                        # the recorder kept only the last window: rewrite the start to the kept span.
+                        # NB: update_take_entry_from_state (below) copies state.started_at/stopped_at
+                        # into the entry, so the rewrite must go through state.started_at.
                         span = float(rr.get("venc:last_span_s") or 0.0)
-                        session_started = entry.started_at or active_take_manifest.started_at
-                        if span > 0 and entry.stopped_at:
+                        session_started = state.started_at or entry.started_at
+                        stopped_at = state.stopped_at or utc_now()
+                        if span > 0:
                             try:
-                                stopped_ts = datetime.fromisoformat(entry.stopped_at.replace("Z", "+00:00")).timestamp()
-                                entry.started_at = _iso_from_epoch(stopped_ts - span)
+                                stopped_ts = datetime.fromisoformat(stopped_at.replace("Z", "+00:00")).timestamp()
+                                state.started_at = _iso_from_epoch(stopped_ts - span)
                             except ValueError:
                                 pass
                             entry.mode_params["video_span_s"] = round(span, 3)
