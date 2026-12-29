@@ -374,6 +374,64 @@ async def _enc_wait_ack(rr: redis.Redis, want: str, timeout: float) -> None:
     )
 
 
+recorder_mode_label_ref = None
+_recorder_mode_checked = 0.0
+
+
+def _systemd_active(unit: str) -> str:
+    try:
+        cp = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=5)
+        return (cp.stdout or "").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _recorder_mode_now() -> str:
+    """Which recorder owns the camera: vertov-rec (ENC) or cinemate-autostart (RAW)."""
+    if _systemd_active("vertov-rec") == "active":
+        return "ENC"
+    if _systemd_active("cinemate-autostart") == "active":
+        return "RAW"
+    return "none"
+
+
+def update_recorder_mode_label(*, force: bool = False) -> None:
+    global _recorder_mode_checked
+    if recorder_mode_label_ref is None:
+        return
+    now = time.monotonic()
+    if not force and now - _recorder_mode_checked < 4.0:
+        return
+    _recorder_mode_checked = now
+    recorder_mode_label_ref.set_text(f"recorder: {_recorder_mode_now()}")
+
+
+def set_recorder_mode(target: str) -> None:
+    """Hand the camera between the RAW stack (cinemate/cinepi-raw) and vertov-rec (ENC)."""
+    if any(s.desired_recording or s.actual_recording for s in device_states.values()):
+        ui.notify("recording in progress — stop before switching recorder mode", type="warning")
+        return
+    if target == "enc":
+        steps = [["sudo", "-n", "systemctl", "stop", "cinemate-autostart"],
+                 ["sudo", "-n", "systemctl", "start", "vertov-rec"]]
+    elif target == "raw":
+        steps = [["sudo", "-n", "systemctl", "stop", "vertov-rec"],
+                 ["sudo", "-n", "systemctl", "start", "cinemate-autostart"]]
+    else:
+        return
+    for cmd in steps:
+        try:
+            cp = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except Exception as exc:
+            ui.notify(f"recorder mode switch failed: {exc}", type="negative")
+            return
+        if cp.returncode != 0:
+            ui.notify(f"{' '.join(cmd)}: {(cp.stderr or cp.stdout).strip()}", type="negative")
+            return
+    ui.notify(f"recorder mode → {target.upper()}")
+    update_recorder_mode_label(force=True)
+
+
 def _spawn_leg(cmd: list[str], log_path: Path) -> subprocess.Popen:
     with open(log_path, "w") as log_f:
         return subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
@@ -491,6 +549,17 @@ async def start_device(device_id: str, *, want_video: bool | None = None, want_a
             leg_dir = _enc_leg_dir(cfg, take.take_id)
             rr = _cinepi_redis(cfg)
             state.latest_file = None  # don't carry the previous take's mp4 into this manifest entry
+            mode = state.capture_mode
+            if mode is CaptureMode.TIMELAPSE:
+                rr.set("venc:mode", "timelapse")
+                rr.set("venc:mode_param", f"{max(0.2, float(state.mode_param or 1.0))}")
+            elif mode is CaptureMode.ROLLING:
+                rr.set("venc:mode", "rolling")
+                rr.set("venc:mode_param", f"{max(10.0, float(state.mode_param or 600.0))}")
+            else:
+                rr.set("venc:mode", "normal")
+                rr.set("venc:mode_param", "0")
+            rr.set("venc:audio", "1" if want_audio else "0")
             rr.set("venc:out_dir", str(leg_dir))
             rr.set("venc:rec", "1")
             try:
@@ -573,7 +642,7 @@ async def stop_device(device_id: str, *, want_video: bool | None = None, want_au
             was_recording = rr.get("venc:is_recording") == "1"
             if was_recording:
                 rr.set("venc:rec", "0")
-                await _enc_wait_ack(rr, "0", 15.0)
+                await _enc_wait_ack(rr, "0", 25.0)
             state.mark_seen()
             state.set_recording(False)
             if was_recording:
@@ -587,12 +656,25 @@ async def stop_device(device_id: str, *, want_video: bool | None = None, want_au
                         enc_meta = dict(entry.metadata.get("enc") or {})
                         enc_meta.update({
                             "leg_dir": str(Path(last_file).parent),
-                            "mp4": "main.mp4",
+                            "mp4": Path(last_file).name,
                             "file": last_file,
                             "size_bytes": size,
                         })
                         entry.metadata["enc"] = enc_meta
                         entry.ingest_status = IngestStatus.PENDING
+                    if entry is not None and entry.capture_mode == "rolling":
+                        # the recorder kept only the last window: rewrite started_at to the kept span
+                        span = float(rr.get("venc:last_span_s") or 0.0)
+                        session_started = entry.started_at or active_take_manifest.started_at
+                        if span > 0 and entry.stopped_at:
+                            try:
+                                stopped_ts = datetime.fromisoformat(entry.stopped_at.replace("Z", "+00:00")).timestamp()
+                                entry.started_at = _iso_from_epoch(stopped_ts - span)
+                            except ValueError:
+                                pass
+                            entry.mode_params["video_span_s"] = round(span, 3)
+                            if session_started:
+                                entry.mode_params["session_started_at"] = session_started
                 else:
                     state.set_error(f"enc take ended without an mp4: {last_file}")
         update_take_entry_from_state(device_id)
@@ -647,6 +729,9 @@ def _finalize_rolling_manifest() -> None:
         return
     for entry in active_take_manifest.devices:
         if entry.capture_mode != "rolling":
+            continue
+        if entry.device_type != "cinepi":
+            # enc rolling takes are finalized in the ENC stop path (recorder reports the kept span)
             continue
         meta = rolling_take_meta.get(entry.device_id) or {}
         folder = Path(meta["folder"]) if meta.get("folder") else None
@@ -809,6 +894,7 @@ def poll_status() -> None:
     update_master_ui()
     update_device_model_ui()
     update_manifest_ui()
+    update_recorder_mode_label()
     persist_runtime_state()
 
 
@@ -876,7 +962,7 @@ def build_device_card(cfg: DeviceConfig) -> None:
                       on_change=lambda e, did=cfg.id: set_arm(did, "video", e.value)).props("dense")
             ui.switch("ARM A", value=state.armed_audio,
                       on_change=lambda e, did=cfg.id: set_arm(did, "audio", e.value)).props("dense")
-        if cfg.type is not DeviceType.ENC and cfg.role in (DeviceRole.VIDEO, DeviceRole.HYBRID):
+        if cfg.role in (DeviceRole.VIDEO, DeviceRole.HYBRID):
             with ui.row().classes("w-full items-center gap-2"):
                 ui.select(["normal", "timelapse", "rolling"], value=state.capture_mode.value,
                           on_change=lambda e, did=cfg.id: set_mode(did, e.value)).props("dense").classes("w-40")
@@ -921,6 +1007,12 @@ def main_page() -> None:
             note_input.on("keydown.enter", lambda e: set_take_note(e.sender.value))
             note_input.on("blur", _save_note_on_blur)
             ui.label("Enter saves the note into the take manifest").classes("text-caption text-grey-5")
+            with ui.row().classes("w-full items-center gap-2 q-mt-sm"):
+                global recorder_mode_label_ref
+                recorder_mode_label_ref = ui.label(f"recorder: {_recorder_mode_now()}").classes("text-subtitle2")
+                ui.button("→ ENC", on_click=lambda: set_recorder_mode("enc")).props("dense outline")
+                ui.button("→ RAW", on_click=lambda: set_recorder_mode("raw")).props("dense outline")
+            ui.label("ENV = vertov-rec owns the camera; RAW = cinemate/cinepi-raw").classes("text-caption text-grey-5")
 
     with ui.row().classes("w-full items-start gap-4 q-mt-md"):
         with ui.card().classes("w-full"):

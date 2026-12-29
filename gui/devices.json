@@ -60,7 +60,7 @@
       "id": "pi_enc",
       "name": "Pi Enc",
       "type": "enc",
-      "role": "video",
+      "role": "hybrid",
       "host": "10.20.10.5",
       "enabled": true,
       "redis_host": "localhost",
