@@ -105,7 +105,24 @@ Redis contract (`venc:*`, same redis as cinemate):
 
 Environment: `VERTOV_ENC_WIDTH`/`VERTOV_ENC_HEIGHT` (1920x1080), `VERTOV_ENC_FPS` (25),
 `VERTOV_ENC_BITRATE` (20000000), `VERTOV_ENC_PREVIEW` (1), `VERTOV_ENC_PREVIEW_PORT` (8002),
-`VERTOV_ENC_PREVIEW_SIZE` (480x270).
+`VERTOV_ENC_PREVIEW_SIZE` (480x270), `VERTOV_ENC_AUDIO_DEVICE` (`plughw:CARD=II,DEV=0`, the RØDE VideoMic GO II).
+
+Capture modes (same semantics as the cinepi stack, set per card in the GUI):
+- `normal` — plain H.264 recording to `main.mp4`.
+- `timelapse` — FrameRate = 1/interval; the mp4 stays real-time with sparse frames
+  (manifest `interval_s`/`capture_fps`; post uses `capture_fps` for pacing).
+- `rolling` — records `session.mp4` continuously; at STOP the recorder keeps only the last
+  `window` seconds (`ffmpeg -sseof`, stream copy → `main.mp4`, session deleted) and publishes
+  `venc:last_span_s`; the GUI rewrites the manifest `started_at`/`video_span_s` and post
+  trims the audio tail (`sync_mode: tail`).
+
+Audio: with ARM A armed the recorder captures a parallel 48 kHz mono s16 WAV to
+`audio.wav` in the leg dir (ffmpeg ALSA capture; full session length in rolling mode).
+Post picks it up in the audio chain (enc wav > zynthian > desktop mic).
+
+Recorder-mode switch (Master card): `→ ENC` stops `cinemate-autostart` and starts
+`vertov-rec`; `→ RAW` reverses it (`sudo -n systemctl`, pi has NOPASSWD). The switch refuses
+while anything is recording.
 
 ### Install as a service
 
